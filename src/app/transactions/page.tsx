@@ -5,12 +5,20 @@ import { loadUserWorkspace } from '@/lib/data/portfolio-loader';
 
 export const dynamic = 'force-dynamic';
 
-export default async function TransactionsPage() {
-  const workspace = await loadUserWorkspace();
+export default async function TransactionsPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ new?: string }>;
+}) {
+  const [workspace, sp] = await Promise.all([loadUserWorkspace(), searchParams]);
 
   return (
     <AppShell userEmail={workspace.userEmail}>
-      {!workspace.configured ? <SetupNotice /> : <TransactionsClient workspace={workspace} />}
+      {!workspace.configured ? (
+        <SetupNotice />
+      ) : (
+        <TransactionsClient workspace={workspace} initialOpenModal={sp.new === '1'} />
+      )}
     </AppShell>
   );
 }

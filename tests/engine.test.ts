@@ -9,6 +9,10 @@ import { computeDividendsReport } from '@/lib/engine/dividends';
 import { buildDashboardView, type LoadedUserWorkspace } from '@/lib/engine/dashboard';
 import { computePolishPit38 } from '@/lib/engine/tax-pl';
 import { fetchAllPages } from '@/lib/supabase/paginate';
+import {
+  normalizeManualSignedAmount,
+  resolveManualTicker,
+} from '@/lib/market/symbol-map';
 import type {
   AccountRecord,
   DailyPricePoint,
@@ -844,5 +848,158 @@ describe('Financial engine (FIFO, FX decomposition, transfers, TWR/XIRR, dividen
     expect(view.twrPct).toBeGreaterThan(nm.twrPct + 10);
     expect(nm.xirrPct).not.toBeNull();
     expect(view.fifo.closedTrades[0].realizedPnlAccount).toBeCloseTo(5, 4);
+  });
+
+  it('resolves manual GPW/broker tickers, enforces cash sign semantics, and calculates PKNORLEN FIFO + TWR + PIT-38', () => {
+    expect(resolveManualTicker('pknorlen', 'AUTO')).toEqual({
+      ticker: 'PKN.PL',
+      suggestedName: 'ORLEN',
+    });
+    expect(resolveManualTicker('PKN', '.PL')).toEqual({
+      ticker: 'PKN.PL',
+      suggestedName: null,
+    });
+    expect(resolveManualTicker('aapl', '.US')).toEqual({
+      ticker: 'AAPL.US',
+      suggestedName: null,
+    });
+    expect(resolveManualTicker('EDO0536', 'MANUAL')).toEqual({
+      ticker: 'EDO0536',
+      suggestedName: null,
+    });
+
+    expect(normalizeManualSignedAmount('buy', 4577.28)).toBe(-4577.28);
+    expect(normalizeManualSignedAmount('withdrawal', -100)).toBe(-100);
+    expect(normalizeManualSignedAmount('withholding_tax', 15)).toBe(-15);
+    expect(normalizeManualSignedAmount('fee', 5)).toBe(-5);
+    expect(normalizeManualSignedAmount('sell', -5754)).toBe(5754);
+    expect(normalizeManualSignedAmount('deposit', -4577.28)).toBe(4577.28);
+    expect(normalizeManualSignedAmount('dividend', -50)).toBe(50);
+    expect(normalizeManualSignedAmount('free_funds_interest', -12)).toBe(12);
+    expect(normalizeManualSignedAmount('correction', -25)).toBe(-25);
+    expect(normalizeManualSignedAmount('correction', 25)).toBe(25);
+
+    const mbankAcc: AccountRecord = {
+      id: 'acc-mbank',
+      broker: 'manual',
+      externalAccountId: 'manual-1',
+      name: 'mBank eMakler',
+      currency: 'PLN',
+      taxWrapper: 'standard',
+    };
+    const pknInst: InstrumentRecord = {
+      id: 'inst-pkn',
+      brokerTicker: 'PKN.PL',
+      name: 'ORLEN',
+      category: 'stock',
+      currency: 'PLN',
+      quoteProvider: 'yahoo',
+      providerSymbol: 'PKN.WA',
+      priceMultiplier: 1,
+      sector: 'Energy',
+      country: 'PL',
+      lastKnownPrice: 115.08,
+      lastKnownPriceAt: '2026-02-26T12:00:00Z',
+    };
+    const pknTxs: TransactionRecord[] = [
+      {
+        id: 'm-dep',
+        accountId: 'acc-mbank',
+        instrumentId: null,
+        externalId: 'm-dep-1',
+        positionId: null,
+        executedAt: '2025-08-08T10:00:00Z',
+        type: 'deposit',
+        product: 'Ręczne',
+        quantity: null,
+        unitPrice: null,
+        amount: 4577.28,
+        currency: 'PLN',
+        fxRate: null,
+        counterpartyAccountExt: null,
+        comment: null,
+      },
+      {
+        id: 'm-buy',
+        accountId: 'acc-mbank',
+        instrumentId: 'inst-pkn',
+        externalId: 'm-buy-1',
+        positionId: null,
+        executedAt: '2025-08-08T12:00:00Z',
+        type: 'buy',
+        product: 'Ręczne',
+        quantity: 50,
+        unitPrice: 4577.28 / 50,
+        amount: -4577.28,
+        currency: 'PLN',
+        fxRate: null,
+        counterpartyAccountExt: null,
+        comment: 'mBank 101580479',
+      },
+      {
+        id: 'm-sell',
+        accountId: 'acc-mbank',
+        instrumentId: 'inst-pkn',
+        externalId: 'm-sell-1',
+        positionId: null,
+        executedAt: '2026-02-26T12:00:00Z',
+        type: 'sell',
+        product: 'Ręczne',
+        quantity: 50,
+        unitPrice: 115.08,
+        amount: 5754.0,
+        currency: 'PLN',
+        fxRate: null,
+        counterpartyAccountExt: null,
+        comment: 'mBank 105211292',
+      },
+    ];
+    const pknPrices: DailyPricePoint[] = [
+      {
+        instrumentId: 'inst-pkn',
+        priceDate: '2025-08-08',
+        closePrice: 91.5456,
+        currency: 'PLN',
+        source: 'yahoo',
+      },
+      {
+        instrumentId: 'inst-pkn',
+        priceDate: '2026-02-26',
+        closePrice: 115.08,
+        currency: 'PLN',
+        source: 'yahoo',
+      },
+    ];
+
+    const view = buildDashboardView(
+      {
+        configured: true,
+        userEmail: 'test@example.com',
+        accounts: [mbankAcc],
+        instruments: [pknInst],
+        transactions: pknTxs,
+        dailyPrices: pknPrices,
+        fxRates: [],
+        benchmarks: [],
+        snapshots: [],
+        importBatches: [],
+        allocationTargets: [],
+      },
+      'acc-mbank'
+    );
+
+    expect(view.fifo.openPositions).toHaveLength(0);
+    expect(view.fifo.closedTrades).toHaveLength(1);
+    expect(view.fifo.realizedPnlTotalPln).toBeCloseTo(1176.72, 2);
+    expect(view.fifo.closedTrades[0].realizedPnlPct).toBeCloseTo(25.7078, 2);
+    expect(view.fifo.cashTotalPln).toBeCloseTo(5754.0, 2);
+    expect(view.twrPct).toBeCloseTo(25.7078, 2);
+
+    const pit2026 = view.pit38.find((y) => y.year === 2026)!;
+    expect(pit2026).toBeDefined();
+    expect(pit2026.revenuePln).toBeCloseTo(5754.0, 2);
+    expect(pit2026.costPln).toBeCloseTo(4577.28, 2);
+    expect(pit2026.profitPln).toBeCloseTo(1176.72, 2);
+    expect(pit2026.tax19Pln).toBeCloseTo(1176.72 * 0.19, 2);
   });
 });

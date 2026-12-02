@@ -10,6 +10,7 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
+  Plus,
   RefreshCw,
   Settings,
   TrendingUp,
@@ -111,6 +112,14 @@ export function AppShell({
         </nav>
 
         <div className="space-y-3 border-t border-slate-800/80 p-4">
+          <Link
+            href="/transactions?new=1"
+            className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-3 py-2 text-xs font-semibold text-slate-950 transition hover:bg-emerald-400"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            Dodaj operację
+          </Link>
+
           <button
             type="button"
             onClick={handleSync}
@@ -197,6 +206,14 @@ export function AppShell({
                   </Link>
                 );
               })}
+              <Link
+                href="/transactions?new=1"
+                onClick={() => setMobileOpen(false)}
+                className="col-span-2 flex items-center justify-center gap-2 rounded-xl bg-emerald-500 px-3 py-2 text-xs font-semibold text-slate-950"
+              >
+                <Plus className="h-4 w-4" />
+                Dodaj operację
+              </Link>
             </div>
             {userEmail && (
               <div className="mt-3 flex items-center justify-between border-t border-slate-800 pt-2 text-xs text-slate-400">

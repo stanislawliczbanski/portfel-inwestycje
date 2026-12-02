@@ -320,3 +320,120 @@ export async function syncUserMarketData(
     warnings,
   };
 }
+
+/**
+ * Ensures historical quotes and NBP FX rates exist back to `txDate` (minus 7d buffer)
+ * when a single transaction is created or edited manually. Best-effort: never throws
+ * on transient upstream quote/NBP failures.
+ */
+export async function ensureMarketDataForTransaction(
+  supabase: SupabaseClient,
+  userId: string,
+  opts: { instrumentId: string | null; currency: string; txDate: string }
+): Promise<void> {
+  const today = toIsoDate(new Date());
+  const neededFrom = subtractDaysIso(opts.txDate, 7);
+  const currenciesToCheck = new Set<string>();
+  const accCur = opts.currency.trim().toUpperCase();
+  if (accCur && accCur !== 'PLN') currenciesToCheck.add(accCur);
+
+  if (opts.instrumentId) {
+    try {
+      const { data: instRow } = await supabase
+        .from('instruments')
+        .select('id, broker_ticker, category, currency, quote_provider, provider_symbol, price_multiplier')
+        .eq('id', opts.instrumentId)
+        .eq('user_id', userId)
+        .maybeSingle();
+
+      if (instRow) {
+        const inst = mapDbInstrument(instRow);
+        if (inst.currency && inst.currency !== 'PLN') {
+          currenciesToCheck.add(inst.currency.toUpperCase());
+        }
+
+        if (inst.category !== 'cfd' && inst.quoteProvider !== 'manual') {
+          const { data: earliestRows } = await supabase
+            .from('daily_prices')
+            .select('price_date')
+            .eq('user_id', userId)
+            .eq('instrument_id', inst.id)
+            .order('price_date', { ascending: true })
+            .limit(1);
+
+          const earliestDate = earliestRows?.[0]?.price_date as string | undefined;
+          if (!earliestDate || earliestDate > opts.txDate) {
+            const bars = await fetchInstrumentDailyQuotes({
+              brokerTicker: inst.brokerTicker,
+              quoteProvider: inst.quoteProvider,
+              providerSymbol: inst.providerSymbol,
+              priceMultiplier: inst.priceMultiplier,
+              startDate: neededFrom,
+              endDate: today,
+            });
+
+            if (bars.length > 0) {
+              const payload = bars.map((b) => ({
+                user_id: userId,
+                instrument_id: inst.id,
+                price_date: b.priceDate,
+                close_price: b.closePrice,
+                currency: inst.currency,
+                source: b.source,
+              }));
+              for (let i = 0; i < payload.length; i += 500) {
+                await supabase
+                  .from('daily_prices')
+                  .upsert(payload.slice(i, i + 500), { onConflict: 'instrument_id,price_date' });
+              }
+              const newest = bars[bars.length - 1];
+              await supabase
+                .from('instruments')
+                .update({
+                  last_known_price: newest.closePrice,
+                  last_known_price_at: new Date(`${newest.priceDate}T21:00:00Z`).toISOString(),
+                })
+                .eq('id', inst.id)
+                .eq('user_id', userId);
+            }
+          }
+        }
+      }
+    } catch {
+      // Quote fetch is best-effort; never fail saving user's transaction
+    }
+  }
+
+  for (const cur of currenciesToCheck) {
+    try {
+      const { data: earliestFx } = await supabase
+        .from('fx_rates')
+        .select('rate_date')
+        .eq('user_id', userId)
+        .eq('currency', cur)
+        .order('rate_date', { ascending: true })
+        .limit(1);
+
+      const earliestRateDate = earliestFx?.[0]?.rate_date as string | undefined;
+      if (!earliestRateDate || earliestRateDate > opts.txDate) {
+        const rates = await fetchNbpTabelaARates(cur, neededFrom, today);
+        if (rates.length > 0) {
+          const payload = rates.map((r) => ({
+            user_id: userId,
+            rate_date: r.rateDate,
+            currency: r.currency,
+            rate_to_pln: r.rateToPln,
+            source: 'nbp',
+          }));
+          for (let i = 0; i < payload.length; i += 500) {
+            await supabase
+              .from('fx_rates')
+              .upsert(payload.slice(i, i + 500), { onConflict: 'user_id,currency,rate_date' });
+          }
+        }
+      }
+    } catch {
+      // FX fetch is best-effort; never fail saving user's transaction
+    }
+  }
+}

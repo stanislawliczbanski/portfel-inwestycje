@@ -99,3 +99,101 @@ export function getStooqSymbol(brokerTicker: string): string | null {
   }
   return null;
 }
+
+export type ManualMarketSuffix = 'AUTO' | '.PL' | '.US' | '.DE' | '.UK' | 'MANUAL';
+
+const GPW_BROKER_ALIASES: Record<string, { ticker: string; name: string }> = {
+  PKNORLEN: { ticker: 'PKN.PL', name: 'ORLEN' },
+  ORLEN: { ticker: 'PKN.PL', name: 'ORLEN' },
+  PKOBP: { ticker: 'PKO.PL', name: 'PKO BP' },
+  PEKAO: { ticker: 'PEO.PL', name: 'Bank Pekao' },
+  CDPROJEKT: { ticker: 'CDR.PL', name: 'CD Projekt' },
+  CDR: { ticker: 'CDR.PL', name: 'CD Projekt' },
+  KGHM: { ticker: 'KGH.PL', name: 'KGHM' },
+  PZU: { ticker: 'PZU.PL', name: 'PZU' },
+  LPP: { ticker: 'LPP.PL', name: 'LPP' },
+  DINOPL: { ticker: 'DNP.PL', name: 'Dino Polska' },
+  DINO: { ticker: 'DNP.PL', name: 'Dino Polska' },
+  ALLEGRO: { ticker: 'ALE.PL', name: 'Allegro' },
+  KRUK: { ticker: 'KRU.PL', name: 'Kruk' },
+  MBANK: { ticker: 'MBK.PL', name: 'mBank' },
+  SANTANDER: { ticker: 'SPL.PL', name: 'Santander Bank Polska' },
+  SANPL: { ticker: 'SPL.PL', name: 'Santander Bank Polska' },
+  ALIOR: { ticker: 'ALR.PL', name: 'Alior Bank' },
+  BUDIMEX: { ticker: 'BDX.PL', name: 'Budimex' },
+  ORANGEPL: { ticker: 'OPL.PL', name: 'Orange Polska' },
+  JSW: { ticker: 'JSW.PL', name: 'JSW' },
+  PGE: { ticker: 'PGE.PL', name: 'PGE' },
+  TAURONPE: { ticker: 'TPE.PL', name: 'Tauron PE' },
+  TAURON: { ticker: 'TPE.PL', name: 'Tauron PE' },
+  ENEA: { ticker: 'ENA.PL', name: 'Enea' },
+  CYFRPLSAT: { ticker: 'CPS.PL', name: 'Cyfrowy Polsat' },
+  CCC: { ticker: 'CCC.PL', name: 'CCC' },
+  XTB: { ticker: 'XTB.PL', name: 'XTB' },
+  ASBIS: { ticker: 'ASB.PL', name: 'Asbis' },
+  GPW: { ticker: 'GPW.PL', name: 'GPW' },
+  DIAGNOSTYKA: { ticker: 'DIA.PL', name: 'Diagnostyka' },
+  BENEFIT: { ticker: 'BFT.PL', name: 'Benefit Systems' },
+  KETY: { ticker: 'KTY.PL', name: 'Grupa Kęty' },
+  PEPCO: { ticker: 'PCO.PL', name: 'Pepco Group' },
+  ZABKA: { ticker: 'ZAB.PL', name: 'Żabka Group' },
+  TEXT: { ticker: 'TXT.PL', name: 'Text' },
+  '11BIT': { ticker: '11B.PL', name: '11 bit studios' },
+  DOMDEV: { ticker: 'DOM.PL', name: 'Dom Development' },
+  INTERCARS: { ticker: 'CAR.PL', name: 'Inter Cars' },
+  MILLENNIUM: { ticker: 'MIL.PL', name: 'Bank Millennium' },
+  HANDLOWY: { ticker: 'BHW.PL', name: 'Bank Handlowy' },
+  INGBSK: { ticker: 'ING.PL', name: 'ING Bank Śląski' },
+  PLAYWAY: { ticker: 'PLW.PL', name: 'PlayWay' },
+};
+
+/**
+ * Resolves manual ticker inputs (including Polish broker names like mBank `PKNORLEN`)
+ * into normalized `.PL` / `.US` / `.DE` / `.UK` symbols with quote provider support.
+ */
+export function resolveManualTicker(
+  rawTicker: string,
+  marketSuffix: ManualMarketSuffix = 'AUTO'
+): { ticker: string; suggestedName: string | null } {
+  const cleaned = rawTicker.trim().toUpperCase();
+  if (!cleaned) {
+    return { ticker: '', suggestedName: null };
+  }
+
+  if (marketSuffix !== 'MANUAL') {
+    const aliasKey = cleaned.replace(/[\s\-_.]+/g, '');
+    const alias = GPW_BROKER_ALIASES[aliasKey];
+    if (alias) {
+      return { ticker: alias.ticker, suggestedName: alias.name };
+    }
+  }
+
+  if (
+    !cleaned.includes('.') &&
+    (marketSuffix === '.PL' ||
+      marketSuffix === '.US' ||
+      marketSuffix === '.DE' ||
+      marketSuffix === '.UK')
+  ) {
+    return { ticker: `${cleaned}${marketSuffix}`, suggestedName: null };
+  }
+
+  return { ticker: cleaned, suggestedName: null };
+}
+
+/** Enforces account-cash sign semantics on manually entered transactions. */
+export function normalizeManualSignedAmount(type: string, rawAmount: number): number {
+  if (!Number.isFinite(rawAmount)) return 0;
+  if (type === 'buy' || type === 'withdrawal' || type === 'withholding_tax' || type === 'fee') {
+    return rawAmount === 0 ? 0 : -Math.abs(rawAmount);
+  }
+  if (
+    type === 'sell' ||
+    type === 'deposit' ||
+    type === 'dividend' ||
+    type === 'free_funds_interest'
+  ) {
+    return Math.abs(rawAmount);
+  }
+  return rawAmount;
+}

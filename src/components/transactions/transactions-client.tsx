@@ -2,9 +2,39 @@
 
 import { useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { Download, Plus, Search, Trash2, X } from 'lucide-react';
+import { Check, Download, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
 import type { LoadedUserWorkspace } from '@/lib/engine/dashboard';
-import { cn, formatCurrency, formatDateTimePl, formatNumber } from '@/lib/utils';
+import type { TransactionRecord } from '@/lib/engine/types';
+import {
+  mapXtbTicker,
+  normalizeManualSignedAmount,
+  resolveManualTicker,
+  type ManualMarketSuffix,
+} from '@/lib/market/symbol-map';
+import { cn, formatCurrency, formatDateTimePl, formatNumber, toIsoDate } from '@/lib/utils';
+
+type ManualTxType =
+  | 'buy'
+  | 'sell'
+  | 'deposit'
+  | 'withdrawal'
+  | 'dividend'
+  | 'withholding_tax'
+  | 'free_funds_interest'
+  | 'fee'
+  | 'correction';
+
+const EDITABLE_TYPES = new Set<string>([
+  'buy',
+  'sell',
+  'deposit',
+  'withdrawal',
+  'dividend',
+  'withholding_tax',
+  'free_funds_interest',
+  'fee',
+  'correction',
+]);
 
 const TYPE_LABELS: Record<string, string> = {
   buy: 'Kupno',
@@ -25,7 +55,20 @@ const TYPE_LABELS: Record<string, string> = {
   correction: 'Korekta',
 };
 
-export function TransactionsClient({ workspace }: { workspace: LoadedUserWorkspace }) {
+function parseDecimal(raw: string): number | null {
+  const normalized = raw.replace(/[\s\u00A0]+/g, '').replace(',', '.');
+  if (!normalized) return null;
+  const num = Number(normalized);
+  return Number.isFinite(num) ? num : null;
+}
+
+export function TransactionsClient({
+  workspace,
+  initialOpenModal = false,
+}: {
+  workspace: LoadedUserWorkspace;
+  initialOpenModal?: boolean;
+}) {
   const router = useRouter();
   const [accountFilter, setAccountFilter] = useState('ALL');
   const [typeFilter, setTypeFilter] = useState('ALL');
@@ -33,27 +76,40 @@ export function TransactionsClient({ workspace }: { workspace: LoadedUserWorkspa
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
 
-  const [modalOpen, setModalOpen] = useState(false);
+  const [modalOpen, setModalOpen] = useState(() => Boolean(initialOpenModal));
+  const [editingTxId, setEditingTxId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   const [accountId, setAccountId] = useState<string>(workspace.accounts[0]?.id ?? 'NEW');
-  const [newAccountName, setNewAccountName] = useState('Obligacje Skarbowe EDO');
+  const [newAccountName, setNewAccountName] = useState('');
   const [newAccountCurrency, setNewAccountCurrency] = useState('PLN');
   const [newAccountWrapper, setNewAccountWrapper] = useState<'standard' | 'ike' | 'ikze'>('standard');
-  const [executedAt, setExecutedAt] = useState(() => new Date().toISOString().slice(0, 16));
-  const [txType, setTxType] = useState<
-    'buy' | 'sell' | 'deposit' | 'withdrawal' | 'dividend' | 'withholding_tax' | 'free_funds_interest' | 'fee'
-  >('buy');
+  const [executedDate, setExecutedDate] = useState(() => toIsoDate(new Date()));
+  const [txType, setTxType] = useState<ManualTxType>('buy');
   const [brokerTicker, setBrokerTicker] = useState('');
+  const [marketSuffix, setMarketSuffix] = useState<ManualMarketSuffix>('AUTO');
   const [instrumentName, setInstrumentName] = useState('');
   const [instrumentCategory, setInstrumentCategory] = useState<
     'stock' | 'etf' | 'etn' | 'bond' | 'cfd' | 'cash' | 'other'
-  >('bond');
+  >('stock');
   const [quantity, setQuantity] = useState('');
   const [unitPrice, setUnitPrice] = useState('');
   const [amount, setAmount] = useState('');
+  const [lastEditedNumericField, setLastEditedNumericField] = useState<'price' | 'amount' | null>(
+    null
+  );
+  const [autoFundDeposit, setAutoFundDeposit] = useState(() => {
+    const firstId = workspace.accounts[0]?.id;
+    if (!firstId) return true;
+    const avail = workspace.transactions
+      .filter((t) => t.accountId === firstId)
+      .reduce((s, t) => s + t.amount, 0);
+    return avail <= 0;
+  });
+  const [autoWithdrawProceeds, setAutoWithdrawProceeds] = useState(false);
   const [comment, setComment] = useState('');
 
   const accountMap = useMemo(
@@ -64,6 +120,18 @@ export function TransactionsClient({ workspace }: { workspace: LoadedUserWorkspa
     () => new Map(workspace.instruments.map((i) => [i.id, i])),
     [workspace.instruments]
   );
+  const instByTickerMap = useMemo(
+    () => new Map(workspace.instruments.map((i) => [i.brokerTicker.toUpperCase(), i])),
+    [workspace.instruments]
+  );
+  const accountCashMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const acc of workspace.accounts) map.set(acc.id, 0);
+    for (const tx of workspace.transactions) {
+      map.set(tx.accountId, (map.get(tx.accountId) ?? 0) + tx.amount);
+    }
+    return map;
+  }, [workspace.accounts, workspace.transactions]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -81,6 +149,121 @@ export function TransactionsClient({ workspace }: { workspace: LoadedUserWorkspa
       return true;
     });
   }, [workspace.transactions, accountFilter, typeFilter, search, dateFrom, dateTo, instMap]);
+
+  function shouldDefaultAutoFund(accId: string, type: ManualTxType, rawAmt: number | null): boolean {
+    if (type !== 'buy') return false;
+    if (accId === 'NEW') return true;
+    const avail = accountCashMap.get(accId) ?? 0;
+    if (rawAmt === null || rawAmt <= 0) return avail <= 0;
+    return avail < Math.abs(rawAmt) - 0.01;
+  }
+
+  function openCreateModal() {
+    const defaultAccId =
+      accountFilter !== 'ALL' ? accountFilter : (workspace.accounts[0]?.id ?? 'NEW');
+    setEditingTxId(null);
+    setFormError(null);
+    setAccountId(defaultAccId);
+    setNewAccountName('');
+    setNewAccountCurrency('PLN');
+    setNewAccountWrapper('standard');
+    setExecutedDate(toIsoDate(new Date()));
+    setTxType('buy');
+    setBrokerTicker('');
+    setMarketSuffix('AUTO');
+    setInstrumentName('');
+    setInstrumentCategory('stock');
+    setQuantity('');
+    setUnitPrice('');
+    setAmount('');
+    setLastEditedNumericField(null);
+    setAutoFundDeposit(shouldDefaultAutoFund(defaultAccId, 'buy', null));
+    setAutoWithdrawProceeds(false);
+    setComment('');
+    setModalOpen(true);
+  }
+
+  function openEditModal(tx: TransactionRecord) {
+    const inst = tx.instrumentId ? instMap.get(tx.instrumentId) : null;
+    const mappedType: ManualTxType = EDITABLE_TYPES.has(tx.type)
+      ? (tx.type as ManualTxType)
+      : 'correction';
+    setEditingTxId(tx.id);
+    setFormError(null);
+    setAccountId(tx.accountId);
+    setExecutedDate(toIsoDate(tx.executedAt));
+    setTxType(mappedType);
+    setBrokerTicker(inst?.brokerTicker ?? '');
+    setMarketSuffix('AUTO');
+    setInstrumentName(inst?.name ?? '');
+    setInstrumentCategory(inst?.category ?? 'stock');
+    setQuantity(tx.quantity !== null ? String(tx.quantity) : '');
+    setUnitPrice(tx.unitPrice !== null ? String(tx.unitPrice) : '');
+    setAmount(mappedType === 'correction' ? String(tx.amount) : String(Math.abs(tx.amount)));
+    setLastEditedNumericField('amount');
+    setAutoFundDeposit(false);
+    setAutoWithdrawProceeds(false);
+    setComment(tx.comment ?? '');
+    setModalOpen(true);
+  }
+
+  function handleAccountChange(nextAccId: string) {
+    setAccountId(nextAccId);
+    if (!editingTxId) {
+      setAutoFundDeposit(shouldDefaultAutoFund(nextAccId, txType, parseDecimal(amount)));
+    }
+  }
+
+  function handleTypeChange(nextType: ManualTxType) {
+    setTxType(nextType);
+    if (!editingTxId) {
+      setAutoFundDeposit(shouldDefaultAutoFund(accountId, nextType, parseDecimal(amount)));
+      if (nextType !== 'sell') setAutoWithdrawProceeds(false);
+    }
+  }
+
+  function handleQtyChange(nextQtyStr: string) {
+    setQuantity(nextQtyStr);
+    const q = parseDecimal(nextQtyStr);
+    const p = parseDecimal(unitPrice);
+    const a = parseDecimal(amount);
+    if (lastEditedNumericField === 'amount' && q && q > 0 && a !== null) {
+      setUnitPrice((Math.abs(a) / q).toFixed(4).replace(/\.?0+$/, ''));
+    } else if (q && q > 0 && p !== null && p > 0) {
+      const calc = (q * p).toFixed(2);
+      setAmount(calc);
+      if (!editingTxId) {
+        setAutoFundDeposit(shouldDefaultAutoFund(accountId, txType, Number(calc)));
+      }
+    }
+  }
+
+  function handlePriceChange(nextPriceStr: string) {
+    setUnitPrice(nextPriceStr);
+    setLastEditedNumericField('price');
+    const q = parseDecimal(quantity);
+    const p = parseDecimal(nextPriceStr);
+    if (q && q > 0 && p !== null && p >= 0) {
+      const calc = (q * p).toFixed(2);
+      setAmount(calc);
+      if (!editingTxId) {
+        setAutoFundDeposit(shouldDefaultAutoFund(accountId, txType, Number(calc)));
+      }
+    }
+  }
+
+  function handleAmountChange(nextAmountStr: string) {
+    setAmount(nextAmountStr);
+    setLastEditedNumericField('amount');
+    const q = parseDecimal(quantity);
+    const a = parseDecimal(nextAmountStr);
+    if (q && q > 0 && a !== null) {
+      setUnitPrice((Math.abs(a) / q).toFixed(4).replace(/\.?0+$/, ''));
+    }
+    if (!editingTxId) {
+      setAutoFundDeposit(shouldDefaultAutoFund(accountId, txType, a));
+    }
+  }
 
   function handleExportCsv() {
     const header = ['Data', 'Konto', 'Typ', 'Ticker', 'Ilość', 'Cena', 'Kwota', 'Waluta', 'Komentarz'];
@@ -110,35 +293,68 @@ export function TransactionsClient({ workspace }: { workspace: LoadedUserWorkspa
     URL.revokeObjectURL(url);
   }
 
-  async function handleCreate(e: React.FormEvent) {
+  async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setFormError(null);
-    const numAmount = Number(amount);
-    if (!Number.isFinite(numAmount)) {
-      setFormError('Podaj prawidłową kwotę.');
+    setSuccessMsg(null);
+
+    const parsedAmount = parseDecimal(amount);
+    if (parsedAmount === null) {
+      setFormError('Podaj prawidłową kwotę (np. 4577,28).');
+      return;
+    }
+
+    const isCashOnly =
+      txType === 'deposit' ||
+      txType === 'withdrawal' ||
+      txType === 'free_funds_interest' ||
+      txType === 'fee';
+    const showQty = txType === 'buy' || txType === 'sell';
+    const parsedQty = showQty ? parseDecimal(quantity) : null;
+    const parsedPrice = showQty ? parseDecimal(unitPrice) : null;
+
+    if (showQty && parsedQty !== null && parsedQty < 0) {
+      setFormError('Ilość nie może być ujemna.');
       return;
     }
 
     setSubmitting(true);
     try {
-      const res = await fetch('/api/transactions', {
-        method: 'POST',
+      const endpoint = editingTxId ? `/api/transactions/${editingTxId}` : '/api/transactions';
+      const method = editingTxId ? 'PATCH' : 'POST';
+
+      const payload = editingTxId
+        ? {
+            executedAt: executedDate,
+            type: txType,
+            quantity: parsedQty,
+            unitPrice: parsedPrice,
+            amount: parsedAmount,
+            comment: comment.trim() || null,
+          }
+        : {
+            accountId: accountId === 'NEW' ? undefined : accountId,
+            newAccountName: accountId === 'NEW' ? newAccountName : undefined,
+            newAccountCurrency: accountId === 'NEW' ? newAccountCurrency : undefined,
+            newAccountTaxWrapper: accountId === 'NEW' ? newAccountWrapper : undefined,
+            executedAt: executedDate,
+            type: txType,
+            brokerTicker: !isCashOnly ? brokerTicker.trim() || undefined : undefined,
+            marketSuffix: !isCashOnly ? marketSuffix : 'AUTO',
+            instrumentName: !isCashOnly ? instrumentName.trim() || undefined : undefined,
+            instrumentCategory,
+            quantity: parsedQty,
+            unitPrice: parsedPrice,
+            amount: parsedAmount,
+            autoFundDeposit: txType === 'buy' ? autoFundDeposit : false,
+            autoWithdrawProceeds: txType === 'sell' ? autoWithdrawProceeds : false,
+            comment: comment.trim() || undefined,
+          };
+
+      const res = await fetch(endpoint, {
+        method,
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          accountId: accountId === 'NEW' ? undefined : accountId,
-          newAccountName: accountId === 'NEW' ? newAccountName : undefined,
-          newAccountCurrency: accountId === 'NEW' ? newAccountCurrency : undefined,
-          newAccountTaxWrapper: accountId === 'NEW' ? newAccountWrapper : undefined,
-          executedAt: new Date(executedAt).toISOString(),
-          type: txType,
-          brokerTicker: brokerTicker.trim() || undefined,
-          instrumentName: instrumentName.trim() || undefined,
-          instrumentCategory,
-          quantity: quantity ? Number(quantity) : null,
-          unitPrice: unitPrice ? Number(unitPrice) : null,
-          amount: numAmount,
-          comment: comment.trim() || undefined,
-        }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -146,12 +362,12 @@ export function TransactionsClient({ workspace }: { workspace: LoadedUserWorkspa
         return;
       }
       setModalOpen(false);
-      setBrokerTicker('');
-      setInstrumentName('');
-      setQuantity('');
-      setUnitPrice('');
-      setAmount('');
-      setComment('');
+      setEditingTxId(null);
+      setSuccessMsg(
+        editingTxId
+          ? 'Zaktualizowano operację i przeliczono portfel.'
+          : 'Zapisano operację, pobrano notowania i przeliczono portfel.'
+      );
       router.refresh();
     } catch {
       setFormError('Błąd sieci podczas zapisywania');
@@ -162,13 +378,41 @@ export function TransactionsClient({ workspace }: { workspace: LoadedUserWorkspa
 
   async function handleDelete(id: string) {
     setDeletingId(id);
+    setSuccessMsg(null);
     try {
       const res = await fetch(`/api/transactions/${id}`, { method: 'DELETE' });
-      if (res.ok) router.refresh();
+      if (res.ok) {
+        setSuccessMsg('Usunięto operację i przeliczono portfel.');
+        router.refresh();
+      }
     } finally {
       setDeletingId(null);
     }
   }
+
+  const isCashOnlyType =
+    txType === 'deposit' ||
+    txType === 'withdrawal' ||
+    txType === 'free_funds_interest' ||
+    txType === 'fee';
+  const showQtyPrice = txType === 'buy' || txType === 'sell';
+  const activeCurrency =
+    accountId === 'NEW'
+      ? newAccountCurrency.toUpperCase() || 'PLN'
+      : (accountMap.get(accountId)?.currency ?? 'PLN');
+  const activeCash = accountId === 'NEW' ? 0 : (accountCashMap.get(accountId) ?? 0);
+
+  const tickerResolution = resolveManualTicker(brokerTicker, marketSuffix);
+  const matchedExistingInst = tickerResolution.ticker
+    ? instByTickerMap.get(tickerResolution.ticker)
+    : undefined;
+  const metaPreview = tickerResolution.ticker
+    ? mapXtbTicker(tickerResolution.ticker, instrumentCategory.toUpperCase(), activeCurrency)
+    : null;
+
+  const parsedAmountPreview = parseDecimal(amount);
+  const signedAmountPreview =
+    parsedAmountPreview !== null ? normalizeManualSignedAmount(txType, parsedAmountPreview) : null;
 
   return (
     <div className="space-y-6">
@@ -190,13 +434,28 @@ export function TransactionsClient({ workspace }: { workspace: LoadedUserWorkspa
           </button>
           <button
             type="button"
-            onClick={() => setModalOpen(true)}
+            onClick={openCreateModal}
             className="flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
           >
             <Plus className="h-4 w-4" /> Dodaj operację ręcznie
           </button>
         </div>
       </div>
+
+      {successMsg && (
+        <div className="flex items-center justify-between rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-300">
+          <span className="flex items-center gap-2">
+            <Check className="h-4 w-4" /> {successMsg}
+          </span>
+          <button
+            type="button"
+            onClick={() => setSuccessMsg(null)}
+            className="rounded p-0.5 text-emerald-400 hover:bg-emerald-500/20"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Filters */}
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
@@ -275,6 +534,7 @@ export function TransactionsClient({ workspace }: { workspace: LoadedUserWorkspa
             {filtered.slice(0, 300).map((tx) => {
               const acc = accountMap.get(tx.accountId);
               const inst = tx.instrumentId ? instMap.get(tx.instrumentId) : null;
+              const isEditable = EDITABLE_TYPES.has(tx.type);
               return (
                 <tr key={tx.id} className="hover:bg-slate-800/30">
                   <td className="whitespace-nowrap px-4 py-2.5 text-slate-300">
@@ -315,16 +575,28 @@ export function TransactionsClient({ workspace }: { workspace: LoadedUserWorkspa
                   <td className="max-w-[260px] truncate px-3 py-2.5 text-[11px] text-slate-400">
                     {tx.comment ?? '—'}
                   </td>
-                  <td className="px-3 py-2.5 text-right">
-                    <button
-                      type="button"
-                      onClick={() => handleDelete(tx.id)}
-                      disabled={deletingId === tx.id}
-                      title="Usuń operację"
-                      className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-800 hover:text-rose-400 disabled:opacity-50"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                  <td className="whitespace-nowrap px-3 py-2.5 text-right">
+                    <div className="inline-flex items-center gap-1">
+                      {isEditable && (
+                        <button
+                          type="button"
+                          onClick={() => openEditModal(tx)}
+                          title="Edytuj operację"
+                          className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-800 hover:text-emerald-300"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleDelete(tx.id)}
+                        disabled={deletingId === tx.id}
+                        title="Usuń operację"
+                        className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-800 hover:text-rose-400 disabled:opacity-50"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   </td>
                 </tr>
               );
@@ -340,14 +612,21 @@ export function TransactionsClient({ workspace }: { workspace: LoadedUserWorkspa
         </table>
       </div>
 
-      {/* Add Manual Transaction Modal */}
+      {/* Add / Edit Manual Transaction Modal */}
       {modalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-          <div className="w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 overflow-y-auto">
+          <div className="my-auto w-full max-w-xl rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
             <div className="mb-4 flex items-center justify-between">
-              <h2 className="text-base font-semibold text-white">
-                Dodaj operację ręcznie (np. obligacje EDO/COI, gotówka)
-              </h2>
+              <div>
+                <h2 className="text-base font-semibold text-white">
+                  {editingTxId ? 'Edytuj operację' : 'Dodaj pojedynczą operację'}
+                </h2>
+                <p className="text-[11px] text-slate-400">
+                  {editingTxId
+                    ? 'Zmień parametry transakcji — portfel i TWR/XIRR zostaną automatycznie przeliczone.'
+                    : 'Akcje z innych maklerów (np. mBank, BOSSA), obligacje EDO/COI lub operacje gotówkowe.'}
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={() => setModalOpen(false)}
@@ -357,170 +636,346 @@ export function TransactionsClient({ workspace }: { workspace: LoadedUserWorkspa
               </button>
             </div>
 
-            <form onSubmit={handleCreate} className="space-y-3 text-xs">
-              <div>
-                <label className="mb-1 block text-slate-300">Konto</label>
-                <select
-                  value={accountId}
-                  onChange={(e) => setAccountId(e.target.value)}
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-                >
-                  {workspace.accounts.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.name} ({a.currency})
-                    </option>
-                  ))}
-                  <option value="NEW">+ Utwórz nowe konto ręczne</option>
-                </select>
-              </div>
-
-              {accountId === 'NEW' && (
-                <div className="grid grid-cols-3 gap-2 rounded-xl border border-slate-800 bg-slate-950/60 p-3">
-                  <input
-                    type="text"
-                    required
-                    value={newAccountName}
-                    onChange={(e) => setNewAccountName(e.target.value)}
-                    placeholder="Nazwa konta"
-                    className="col-span-3 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-white"
-                  />
-                  <input
-                    type="text"
-                    required
-                    maxLength={3}
-                    value={newAccountCurrency}
-                    onChange={(e) => setNewAccountCurrency(e.target.value.toUpperCase())}
-                    placeholder="PLN"
-                    className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-white"
-                  />
-                  <select
-                    value={newAccountWrapper}
-                    onChange={(e) =>
-                      setNewAccountWrapper(e.target.value as 'standard' | 'ike' | 'ikze')
-                    }
-                    className="col-span-2 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-white"
-                  >
-                    <option value="standard">Standardowe (opodatkowane)</option>
-                    <option value="ike">IKE</option>
-                    <option value="ikze">IKZE</option>
-                  </select>
+            <form onSubmit={handleSubmit} className="space-y-3.5 text-xs">
+              {/* Account */}
+              {editingTxId ? (
+                <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2 text-slate-300">
+                  <span>
+                    Konto:{' '}
+                    <strong className="text-white">
+                      {accountMap.get(accountId)?.name ?? 'Konto'}
+                    </strong>{' '}
+                    ({activeCurrency})
+                  </span>
+                  {brokerTicker && (
+                    <span>
+                      Walor: <strong className="text-emerald-300">{brokerTicker}</strong>
+                    </span>
+                  )}
                 </div>
+              ) : (
+                <>
+                  <div>
+                    <label className="mb-1 flex items-center justify-between text-slate-300">
+                      <span>Konto</span>
+                      {accountId !== 'NEW' && (
+                        <span className="text-[11px] text-slate-400">
+                          Wolna gotówka: {formatCurrency(activeCash, activeCurrency)}
+                        </span>
+                      )}
+                    </label>
+                    <select
+                      value={accountId}
+                      onChange={(e) => handleAccountChange(e.target.value)}
+                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+                    >
+                      {workspace.accounts.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.name} ({a.currency} • gotówka:{' '}
+                          {formatNumber(accountCashMap.get(a.id) ?? 0, 2)} {a.currency})
+                        </option>
+                      ))}
+                      <option value="NEW">+ Utwórz nowe konto (np. mBank / IKE / Obligacje)</option>
+                    </select>
+                  </div>
+
+                  {accountId === 'NEW' && (
+                    <div className="grid grid-cols-3 gap-2 rounded-xl border border-slate-800 bg-slate-950/60 p-3">
+                      <input
+                        type="text"
+                        required
+                        value={newAccountName}
+                        onChange={(e) => setNewAccountName(e.target.value)}
+                        placeholder="np. mBank eMakler / Obligacje EDO"
+                        className="col-span-3 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-white placeholder-slate-500"
+                      />
+                      <input
+                        type="text"
+                        required
+                        maxLength={3}
+                        value={newAccountCurrency}
+                        onChange={(e) => setNewAccountCurrency(e.target.value.toUpperCase())}
+                        placeholder="PLN"
+                        className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-white"
+                      />
+                      <select
+                        value={newAccountWrapper}
+                        onChange={(e) =>
+                          setNewAccountWrapper(e.target.value as 'standard' | 'ike' | 'ikze')
+                        }
+                        className="col-span-2 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-white"
+                      >
+                        <option value="standard">Standardowe (PIT-38)</option>
+                        <option value="ike">IKE (zwolnione z podatku)</option>
+                        <option value="ikze">IKZE (zwolnione z podatku)</option>
+                      </select>
+                    </div>
+                  )}
+                </>
               )}
 
+              {/* Type + Date */}
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="mb-1 block text-slate-300">Typ operacji</label>
                   <select
                     value={txType}
-                    onChange={(e) => setTxType(e.target.value as typeof txType)}
+                    onChange={(e) => handleTypeChange(e.target.value as ManualTxType)}
                     className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white"
                   >
-                    <option value="buy">Kupno (uj. kwota)</option>
-                    <option value="sell">Sprzedaż (dod. kwota)</option>
-                    <option value="deposit">Wpłata (dod. kwota)</option>
-                    <option value="withdrawal">Wypłata (uj. kwota)</option>
-                    <option value="dividend">Dywidenda / Odsetki</option>
+                    <option value="buy">Kupno waloru</option>
+                    <option value="sell">Sprzedaż waloru</option>
+                    <option value="deposit">Wpłata gotówki</option>
+                    <option value="withdrawal">Wypłata gotówki</option>
+                    <option value="dividend">Dywidenda</option>
+                    <option value="withholding_tax">Podatek u źródła (WHT)</option>
                     <option value="free_funds_interest">Odsetki od gotówki</option>
-                    <option value="withholding_tax">Podatek (uj. kwota)</option>
                     <option value="fee">Opłata / Prowizja</option>
+                    <option value="correction">Korekta salda</option>
                   </select>
                 </div>
                 <div>
-                  <label className="mb-1 block text-slate-300">Data i czas</label>
+                  <label className="mb-1 block text-slate-300">Data sesji / operacji</label>
                   <input
-                    type="datetime-local"
+                    type="date"
                     required
-                    value={executedAt}
-                    onChange={(e) => setExecutedAt(e.target.value)}
+                    value={executedDate}
+                    onChange={(e) => setExecutedDate(e.target.value)}
                     className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white"
                   />
                 </div>
               </div>
 
-              <div className="grid grid-cols-3 gap-3">
-                <div>
-                  <label className="mb-1 block text-slate-300">Ticker (opcj.)</label>
-                  <input
-                    type="text"
-                    value={brokerTicker}
-                    onChange={(e) => setBrokerTicker(e.target.value)}
-                    placeholder="np. EDO0536"
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-slate-300">Nazwa</label>
-                  <input
-                    type="text"
-                    value={instrumentName}
-                    onChange={(e) => setInstrumentName(e.target.value)}
-                    placeholder="np. Obligacje 10-letnie"
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-slate-300">Kategoria</label>
-                  <select
-                    value={instrumentCategory}
-                    onChange={(e) =>
-                      setInstrumentCategory(e.target.value as typeof instrumentCategory)
-                    }
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-                  >
-                    <option value="bond">Obligacje</option>
-                    <option value="stock">Akcje</option>
-                    <option value="etf">ETF</option>
-                    <option value="cash">Gotówka</option>
-                    <option value="other">Inne</option>
-                  </select>
-                </div>
-              </div>
+              {/* Instrument block (only for Create mode and non-cash types) */}
+              {!editingTxId && !isCashOnlyType && (
+                <div className="space-y-2 rounded-xl border border-slate-800/80 bg-slate-950/40 p-3">
+                  <datalist id="manual-instruments-list">
+                    {workspace.instruments.map((inst) => (
+                      <option
+                        key={inst.id}
+                        value={inst.brokerTicker}
+                        label={`${inst.name} (${inst.currency})`}
+                      />
+                    ))}
+                  </datalist>
 
-              <div className="grid grid-cols-3 gap-3">
-                <div>
-                  <label className="mb-1 block text-slate-300">Ilość</label>
-                  <input
-                    type="number"
-                    step="any"
-                    value={quantity}
-                    onChange={(e) => setQuantity(e.target.value)}
-                    placeholder="np. 50"
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-                  />
+                  <div className="grid grid-cols-3 gap-2.5">
+                    <div>
+                      <label className="mb-1 block text-slate-300">Ticker / Nazwa z maklera</label>
+                      <input
+                        type="text"
+                        list="manual-instruments-list"
+                        value={brokerTicker}
+                        onChange={(e) => setBrokerTicker(e.target.value)}
+                        placeholder="np. PKNORLEN, PKN.PL"
+                        className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-white placeholder-slate-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-slate-300">Rynek / Giełda</label>
+                      <select
+                        value={marketSuffix}
+                        onChange={(e) => setMarketSuffix(e.target.value as ManualMarketSuffix)}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-white"
+                      >
+                        <option value="AUTO">Auto (rozpoznaj)</option>
+                        <option value=".PL">GPW (.PL)</option>
+                        <option value=".US">USA (.US)</option>
+                        <option value=".DE">Europa (.DE)</option>
+                        <option value=".UK">Londyn (.UK)</option>
+                        <option value="MANUAL">Bez giełdy / Obligacje</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-slate-300">Kategoria</label>
+                      <select
+                        value={instrumentCategory}
+                        onChange={(e) =>
+                          setInstrumentCategory(e.target.value as typeof instrumentCategory)
+                        }
+                        className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-white"
+                      >
+                        <option value="stock">Akcje</option>
+                        <option value="etf">ETF</option>
+                        <option value="etn">ETN / Krypto</option>
+                        <option value="bond">Obligacje</option>
+                        <option value="cash">Gotówka</option>
+                        <option value="other">Inne</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-slate-300">Pełna nazwa (opcjonalnie)</label>
+                    <input
+                      type="text"
+                      value={instrumentName}
+                      onChange={(e) => setInstrumentName(e.target.value)}
+                      placeholder={
+                        tickerResolution.suggestedName
+                          ? `Domyślnie: ${tickerResolution.suggestedName}`
+                          : 'np. ORLEN / Obligacje 10-letnie'
+                      }
+                      className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-white placeholder-slate-500"
+                    />
+                  </div>
+
+                  {tickerResolution.ticker && (
+                    <div className="rounded-lg bg-slate-900/90 px-2.5 py-1.5 text-[11px] text-slate-300">
+                      {matchedExistingInst ? (
+                        <span>
+                          Znaleziono w portfelu:{' '}
+                          <strong className="text-emerald-400">
+                            {matchedExistingInst.brokerTicker}
+                          </strong>{' '}
+                          ({matchedExistingInst.name}, {matchedExistingInst.currency})
+                        </span>
+                      ) : instrumentCategory === 'bond' || marketSuffix === 'MANUAL' ? (
+                        <span>
+                          <strong className="text-amber-300">{tickerResolution.ticker}</strong> —
+                          tryb ręczny (wycena na podstawie ostatniej ceny / zakupu)
+                        </span>
+                      ) : metaPreview && metaPreview.quoteProvider !== 'manual' ? (
+                        <span>
+                          Rozpoznano:{' '}
+                          <strong className="text-emerald-400">{tickerResolution.ticker}</strong>
+                          {tickerResolution.suggestedName
+                            ? ` (${tickerResolution.suggestedName})`
+                            : ''}{' '}
+                          — automatyczne notowania ({metaPreview.providerSymbol ?? metaPreview.quoteProvider})
+                        </span>
+                      ) : (
+                        <span>
+                          Symbol: <strong className="text-white">{tickerResolution.ticker}</strong>{' '}
+                          — wybierz giełdę (np. GPW .PL lub USA .US), aby pobierać notowania automatycznie
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
+              )}
+
+              {/* Quantity / Unit Price / Amount */}
+              <div className={cn('grid gap-3', showQtyPrice ? 'grid-cols-3' : 'grid-cols-1')}>
+                {showQtyPrice && (
+                  <>
+                    <div>
+                      <label className="mb-1 block text-slate-300">Ilość</label>
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        value={quantity}
+                        onChange={(e) => handleQtyChange(e.target.value)}
+                        placeholder="np. 50"
+                        className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-slate-300">Cena jedn. (opcj.)</label>
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        value={unitPrice}
+                        onChange={(e) => handlePriceChange(e.target.value)}
+                        placeholder="np. 115,08"
+                        className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white tabular-nums"
+                      />
+                    </div>
+                  </>
+                )}
                 <div>
-                  <label className="mb-1 block text-slate-300">Cena jedn.</label>
+                  <label className="mb-1 block text-slate-300">
+                    Kwota całkowita (z prowizją)* ({activeCurrency})
+                  </label>
                   <input
-                    type="number"
-                    step="any"
-                    value={unitPrice}
-                    onChange={(e) => setUnitPrice(e.target.value)}
-                    placeholder="np. 100"
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-slate-300">Kwota gotówkowa*</label>
-                  <input
-                    type="number"
-                    step="any"
+                    type="text"
+                    inputMode="decimal"
                     required
                     value={amount}
-                    onChange={(e) => setAmount(e.target.value)}
-                    placeholder="-5000 lub +5000"
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+                    onChange={(e) => handleAmountChange(e.target.value)}
+                    placeholder="np. 4 577,28"
+                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white tabular-nums"
                   />
                 </div>
               </div>
 
+              {signedAmountPreview !== null && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-950/70 px-3 py-2 text-[11px]">
+                  <span className="text-slate-400">
+                    Wpływ na gotówkę konta:{' '}
+                    <strong
+                      className={cn(
+                        'tabular-nums',
+                        signedAmountPreview >= 0 ? 'text-emerald-400' : 'text-rose-300'
+                      )}
+                    >
+                      {signedAmountPreview > 0 ? '+' : ''}
+                      {formatCurrency(signedAmountPreview, activeCurrency)}
+                    </strong>
+                  </span>
+                  {txType !== 'correction' && (
+                    <span className="text-slate-500">
+                      Znak (+/−) ustawiany automatycznie wg typu
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {/* Companion cash flows in Create mode */}
+              {!editingTxId && txType === 'buy' && (
+                <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-emerald-500/25 bg-emerald-500/5 p-3">
+                  <input
+                    type="checkbox"
+                    checked={autoFundDeposit}
+                    onChange={(e) => setAutoFundDeposit(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 accent-emerald-500"
+                  />
+                  <div>
+                    <div className="font-medium text-emerald-300">
+                      Dodaj automatyczną wpłatę gotówki na konto (
+                      {parsedAmountPreview !== null
+                        ? `+${formatCurrency(Math.abs(parsedAmountPreview), activeCurrency)}`
+                        : `+kwota`}
+                      )
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      Zapobiega ujemnemu saldu gotówki i poprawnie liczy kapitał wpłacony oraz TWR / XIRR (zalecane przy dopisywaniu transakcji z innego maklera).
+                    </div>
+                  </div>
+                </label>
+              )}
+
+              {!editingTxId && txType === 'sell' && (
+                <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-slate-800 bg-slate-950/50 p-3">
+                  <input
+                    type="checkbox"
+                    checked={autoWithdrawProceeds}
+                    onChange={(e) => setAutoWithdrawProceeds(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 accent-emerald-500"
+                  />
+                  <div>
+                    <div className="font-medium text-slate-200">
+                      Wypłać środki ze sprzedaży z konta (
+                      {parsedAmountPreview !== null
+                        ? formatCurrency(-Math.abs(parsedAmountPreview), activeCurrency)
+                        : '-kwota'}
+                      )
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      Zaznacz, jeśli po sprzedaży wypłaciłeś tę kwotę poza portfel (np. na konto bankowe).
+                    </div>
+                  </div>
+                </label>
+              )}
+
               <div>
-                <label className="mb-1 block text-slate-300">Komentarz</label>
+                <label className="mb-1 block text-slate-300">Komentarz (opcjonalnie)</label>
                 <input
                   type="text"
                   value={comment}
                   onChange={(e) => setComment(e.target.value)}
-                  placeholder="np. Zakup obligacji EDO maj"
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+                  placeholder="np. mBank zlecenie 101580479"
+                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white placeholder-slate-500"
                 />
               </div>
 
@@ -543,7 +998,11 @@ export function TransactionsClient({ workspace }: { workspace: LoadedUserWorkspa
                   disabled={submitting}
                   className="rounded-xl bg-emerald-500 px-4 py-2 font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-60"
                 >
-                  {submitting ? 'Zapisywanie…' : 'Zapisz operację'}
+                  {submitting
+                    ? 'Zapisywanie i pobieranie notowań…'
+                    : editingTxId
+                      ? 'Zapisz zmiany'
+                      : 'Zapisz operację'}
                 </button>
               </div>
             </form>
