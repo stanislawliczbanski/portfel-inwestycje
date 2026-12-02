@@ -6,6 +6,7 @@ import {
   extractExternalCashFlows,
 } from '@/lib/engine/returns';
 import { computeDividendsReport } from '@/lib/engine/dividends';
+import { buildDashboardView, type LoadedUserWorkspace } from '@/lib/engine/dashboard';
 import { computePolishPit38 } from '@/lib/engine/tax-pl';
 import { fetchAllPages } from '@/lib/supabase/paginate';
 import type {
@@ -622,5 +623,226 @@ describe('Financial engine (FIFO, FX decomposition, transfers, TWR/XIRR, dividen
     expect(fetched).toHaveLength(2350);
     expect(fetched[0]).toBe(1);
     expect(fetched[2349]).toBe(2350);
+  });
+
+  it('subtracts positive WHT refund corrections instead of double-counting them in dividends and PIT-38', () => {
+    const txs: TransactionRecord[] = [
+      {
+        id: 'div-maa',
+        accountId: 'acc-usd',
+        instrumentId: 'inst-o',
+        externalId: 'd-maa',
+        positionId: null,
+        executedAt: '2026-01-10T10:00:00Z',
+        type: 'dividend',
+        product: null,
+        quantity: null,
+        unitPrice: null,
+        amount: 10,
+        currency: 'USD',
+        fxRate: null,
+        counterpartyAccountExt: null,
+        comment: 'O.US USD 1.00/SHR',
+      },
+      {
+        id: 'wht-maa-orig',
+        accountId: 'acc-usd',
+        instrumentId: 'inst-o',
+        externalId: 'w-maa-1',
+        positionId: null,
+        executedAt: '2026-01-10T10:01:00Z',
+        type: 'withholding_tax',
+        product: null,
+        quantity: null,
+        unitPrice: null,
+        amount: -3, // 30% over-withheld
+        currency: 'USD',
+        fxRate: null,
+        counterpartyAccountExt: null,
+        comment: 'O.US USD WHT 30%',
+      },
+      {
+        id: 'wht-maa-refund',
+        accountId: 'acc-usd',
+        instrumentId: 'inst-o',
+        externalId: 'w-maa-2',
+        positionId: null,
+        executedAt: '2026-06-15T10:00:00Z',
+        type: 'withholding_tax',
+        product: null,
+        quantity: null,
+        unitPrice: null,
+        amount: 1.5, // +1.5 USD WHT refund correction (FX 4.2 -> 6.3 PLN refunded)
+        currency: 'USD',
+        fxRate: null,
+        counterpartyAccountExt: null,
+        comment: 'corr O.US USD WHT 15% from 2026-01-10',
+      },
+    ];
+
+    const divReport = computeDividendsReport({
+      accounts,
+      instruments,
+      transactions: txs,
+      fxRates,
+      openPositions: [],
+      accountFilterId: 'acc-usd',
+    });
+
+    // Gross = 10 * 4.0 = 40; WHT = 3 * 4.0 - 1.5 * 4.2 = 12.0 - 6.3 = 5.7; Net = 34.3 PLN
+    expect(divReport.totalGrossDividendsPln).toBeCloseTo(40, 4);
+    expect(divReport.totalWhtPln).toBeCloseTo(5.7, 4);
+    expect(divReport.totalNetDividendsPln).toBeCloseTo(34.3, 4);
+    const monthlyNetSum = divReport.monthlySeries.reduce((s, m) => s + m.netDividendsPln, 0);
+    const monthlyWhtSum = divReport.monthlySeries.reduce((s, m) => s + m.whtPln, 0);
+    const instNetSum = divReport.byInstrument.reduce((s, r) => s + r.netPln, 0);
+    expect(monthlyNetSum).toBeCloseTo(divReport.totalNetDividendsPln, 4);
+    expect(monthlyWhtSum).toBeCloseTo(divReport.totalWhtPln, 4);
+    expect(instNetSum).toBeCloseTo(divReport.totalNetDividendsPln, 4);
+
+    // PIT-38 uses D-1 rates (2026-01-09: 4.0, 2026-06-14: 4.2) -> same net paid 5.7 PLN, due 19% = 7.6 -> remaining = 1.9 PLN
+    const pit = computePolishPit38({ accounts, instruments, transactions: txs, fxRates });
+    expect(pit).toHaveLength(1);
+    expect(pit[0].foreignDividendsGrossPln).toBeCloseTo(40, 4);
+    expect(pit[0].foreignDividendsTaxPaidPln).toBeCloseTo(5.7, 4);
+    expect(pit[0].foreignDividendsRemainingTaxPln).toBeCloseTo(1.9, 4);
+  });
+
+  it('computes exact native USD dashboard metrics, TWR/XIRR, and accounting identity separately from PLN FX translation', () => {
+    const usdPrices: DailyPricePoint[] = [
+      { instrumentId: 'inst-o', priceDate: '2026-01-10', closePrice: 80, currency: 'USD', source: 'yahoo' },
+      { instrumentId: 'inst-o', priceDate: '2026-06-15', closePrice: 90, currency: 'USD', source: 'yahoo' },
+      { instrumentId: 'inst-o', priceDate: '2026-12-01', closePrice: 60, currency: 'USD', source: 'yahoo' },
+    ];
+
+    const txs: TransactionRecord[] = [
+      {
+        id: 'usd-tr1',
+        accountId: 'acc-usd',
+        instrumentId: null,
+        externalId: 'utr1',
+        positionId: null,
+        executedAt: '2026-01-10T09:00:00Z',
+        type: 'transfer',
+        product: null,
+        quantity: null,
+        unitPrice: null,
+        amount: 100,
+        currency: 'USD',
+        fxRate: 0.25,
+        counterpartyAccountExt: '50404305',
+        comment: null,
+      },
+      {
+        id: 'usd-buy1',
+        accountId: 'acc-usd',
+        instrumentId: 'inst-o',
+        externalId: 'ubuy1',
+        positionId: 'up1',
+        executedAt: '2026-01-10T10:00:00Z',
+        type: 'buy',
+        product: null,
+        quantity: 1,
+        unitPrice: 80,
+        amount: -80,
+        currency: 'USD',
+        fxRate: null,
+        counterpartyAccountExt: null,
+        comment: null,
+      },
+      {
+        id: 'usd-sell1',
+        accountId: 'acc-usd',
+        instrumentId: 'inst-o',
+        externalId: 'usell1',
+        positionId: 'up1',
+        executedAt: '2026-06-15T10:00:00Z',
+        type: 'sell',
+        product: null,
+        quantity: 0.5,
+        unitPrice: 90,
+        amount: 45,
+        currency: 'USD',
+        fxRate: null,
+        counterpartyAccountExt: null,
+        comment: null,
+      },
+      {
+        id: 'usd-div1',
+        accountId: 'acc-usd',
+        instrumentId: 'inst-o',
+        externalId: 'udiv1',
+        positionId: null,
+        executedAt: '2026-06-15T11:00:00Z',
+        type: 'dividend',
+        product: null,
+        quantity: null,
+        unitPrice: null,
+        amount: 10,
+        currency: 'USD',
+        fxRate: null,
+        counterpartyAccountExt: null,
+        comment: null,
+      },
+      {
+        id: 'usd-wht1',
+        accountId: 'acc-usd',
+        instrumentId: 'inst-o',
+        externalId: 'uwht1',
+        positionId: null,
+        executedAt: '2026-06-15T11:01:00Z',
+        type: 'withholding_tax',
+        product: null,
+        quantity: null,
+        unitPrice: null,
+        amount: -1.5,
+        currency: 'USD',
+        fxRate: null,
+        counterpartyAccountExt: null,
+        comment: null,
+      },
+    ];
+
+    const workspace: LoadedUserWorkspace = {
+      configured: true,
+      userEmail: 'test@example.com',
+      accounts,
+      instruments,
+      transactions: txs,
+      dailyPrices: usdPrices,
+      fxRates,
+      benchmarks: [],
+      snapshots: [],
+      importBatches: [],
+      allocationTargets: [],
+    };
+
+    const view = buildDashboardView(workspace, 'acc-usd');
+    expect(view.selectedAccount?.currency).toBe('USD');
+    expect(view.nativeMetrics).not.toBeNull();
+    const nm = view.nativeMetrics!;
+
+    // Cash = 100 - 80 + 45 + 10 - 1.5 = 73.5 USD; Invested = 0.5 * 60 = 30 USD => Total = 103.5 USD
+    expect(nm.cash).toBeCloseTo(73.5, 4);
+    expect(nm.investedValue).toBeCloseTo(30, 4);
+    expect(nm.totalValue).toBeCloseTo(103.5, 4);
+    expect(nm.netDeposits).toBeCloseTo(100, 4);
+    expect(nm.totalProfit).toBeCloseTo(3.5, 4);
+    expect(nm.unrealizedPnl).toBeCloseTo(-10, 4);
+    expect(nm.realizedPnl).toBeCloseTo(5, 4);
+    expect(nm.dividendsGross).toBeCloseTo(10, 4);
+    expect(nm.wht).toBeCloseTo(1.5, 4);
+    expect(nm.dividendsNet).toBeCloseTo(8.5, 4);
+    expect(nm.passiveIncomeNet).toBeCloseTo(8.5, 4);
+    // Accounting identity in native USD must close to zero
+    expect(nm.totalProfit - (nm.unrealizedPnl + nm.realizedPnl + nm.passiveIncomeNet)).toBeCloseTo(0, 6);
+    expect(nm.weightedDepositFxToPln).toBeCloseTo(4.0, 4);
+    expect(nm.currentFxToPln).toBeCloseTo(4.5, 4);
+
+    // USD TWR = +3.50% whereas PLN TWR is higher (~+16.44%) due to USD/PLN appreciation (4.0 -> 4.5)
+    expect(nm.twrPct).toBeCloseTo(3.5, 2);
+    expect(view.twrPct).toBeGreaterThan(nm.twrPct + 10);
+    expect(nm.xirrPct).not.toBeNull();
+    expect(view.fifo.closedTrades[0].realizedPnlAccount).toBeCloseTo(5, 4);
   });
 });

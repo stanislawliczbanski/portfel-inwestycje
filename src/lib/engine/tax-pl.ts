@@ -158,7 +158,8 @@ export function computePolishPit38(params: {
       row.foreignDividendsGrossPln += tx.amount * nbpD1.rateToPln;
     } else if (tx.type === 'withholding_tax' && isForeignDiv) {
       const row = getOrCreateYear(year);
-      row.foreignDividendsTaxPaidPln += Math.abs(tx.amount) * nbpD1.rateToPln;
+      // Normal WHT is negative (adds tax paid); positive WHT refund corrections subtract from tax paid
+      row.foreignDividendsTaxPaidPln += -tx.amount * nbpD1.rateToPln;
     }
   }
 
@@ -166,7 +167,7 @@ export function computePolishPit38(params: {
     .map((r) => {
       const tax19Pln = r.profitPln > 0 ? r.profitPln * 0.19 : 0;
       const divDue19 = r.foreignDividendsGrossPln * 0.19;
-      const divRemaining = Math.max(0, divDue19 - r.foreignDividendsTaxPaidPln);
+      const divRemaining = Math.max(0, divDue19 - Math.max(0, r.foreignDividendsTaxPaidPln));
       return {
         ...r,
         tax19Pln,

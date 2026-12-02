@@ -86,6 +86,7 @@ export function mapDbBenchmark(row: any): BenchmarkPoint {
     symbol: row.symbol,
     priceDate: row.price_date,
     closePrice: Number(row.close_price),
+    currency: row.currency ?? (row.symbol === 'WIG20' ? 'PLN' : 'USD'),
   };
 }
 

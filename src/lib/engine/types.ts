@@ -81,6 +81,7 @@ export interface BenchmarkPoint {
   symbol: string;
   priceDate: string; // YYYY-MM-DD
   closePrice: number;
+  currency?: string;
 }
 
 export interface FifoLot {
@@ -109,14 +110,17 @@ export interface OpenPositionSummary {
   avgCostInst: number;
   avgCostPln: number;
   totalCostInst: number;
+  totalCostAccount: number;
   totalCostPln: number;
   currentPriceInst: number;
   currentPriceDate: string | null;
   currentFxToPln: number;
   marketValueInst: number;
+  marketValueAccount: number;
   marketValuePln: number;
   unrealizedPnlInst: number;
   unrealizedPnlInstPct: number;
+  unrealizedPnlAccount: number;
   unrealizedPnlPln: number;
   unrealizedPnlPct: number;
   marketPnlPln: number;
@@ -130,6 +134,7 @@ export interface ClosedTradeSummary {
   buyTransactionId: string | null;
   accountId: string;
   accountName: string;
+  accountCurrency: string;
   taxWrapper: TaxWrapper;
   instrumentId: string | null;
   brokerTicker: string;
@@ -143,6 +148,9 @@ export interface ClosedTradeSummary {
   costPln: number;
   proceedsPln: number;
   realizedPnlPln: number;
+  costAccount: number;
+  proceedsAccount: number;
+  realizedPnlAccount: number;
   realizedPnlPct: number;
   currency: string;
   isCfd: boolean;

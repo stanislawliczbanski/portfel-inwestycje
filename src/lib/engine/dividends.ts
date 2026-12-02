@@ -113,10 +113,11 @@ export function computeDividendsReport(params: {
       bar.netDividendsPln += amountPln;
       bar.totalNetPln += amountPln;
     } else if (kind === 'withholding_tax') {
-      const taxAbs = Math.abs(amountPln);
-      totalWhtPln += taxAbs;
-      bar.whtPln += taxAbs;
-      bar.netDividendsPln += amountPln; // negative reduces net
+      // WHT debits are negative; positive WHT refund corrections (e.g. XTB corr WHT) reduce net WHT paid
+      const taxPaidPln = -amountPln;
+      totalWhtPln += taxPaidPln;
+      bar.whtPln += taxPaidPln;
+      bar.netDividendsPln += amountPln; // negative reduces net; positive refund increases net
       bar.totalNetPln += amountPln;
     } else {
       totalNetInterestPln += amountPln;
@@ -137,7 +138,7 @@ export function computeDividendsReport(params: {
       if (kind === 'dividend') {
         agg.grossPln += amountPln;
       } else {
-        agg.whtPln += Math.abs(amountPln);
+        agg.whtPln += -amountPln;
       }
       instAggMap.set(key, agg);
     }

@@ -30,6 +30,8 @@ import {
   buildDashboardView,
   type LoadedUserWorkspace,
 } from '@/lib/engine/dashboard';
+import { buildFxIndex, findFxOnOrBefore } from '@/lib/engine/fifo';
+import type { OpenPositionSummary } from '@/lib/engine/types';
 import {
   cn,
   formatCurrency,
@@ -94,99 +96,148 @@ function getCutoffDate(timeframe: Timeframe, latestDate: string): string {
 
 export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace }) {
   const [scopeKey, setScopeKey] = useState<string>('ALL');
+  const [currencyMode, setCurrencyMode] = useState<'PLN' | 'ACCOUNT'>('PLN');
   const [chartMode, setChartMode] = useState<ChartMode>('value');
   const [timeframe, setTimeframe] = useState<Timeframe>('ALL');
   const [allocMode, setAllocMode] = useState<AllocMode>('category');
 
   const view = useMemo(() => buildDashboardView(workspace, scopeKey), [workspace, scopeKey]);
+  const isNative = currencyMode === 'ACCOUNT' && view.nativeMetrics !== null;
+  const displayCurrency = isNative ? view.nativeMetrics!.currency : 'PLN';
 
-  const benchmarkIndexMap = useMemo(() => {
-    const map = new Map<string, Map<string, number>>();
+  const fxIndex = useMemo(() => buildFxIndex(workspace.fxRates), [workspace.fxRates]);
+
+  const benchmarkSortedMap = useMemo(() => {
+    const map = new Map<string, { priceDate: string; closePrice: number; currency: string }[]>();
     for (const b of workspace.benchmarks) {
-      let inner = map.get(b.symbol);
-      if (!inner) {
-        inner = new Map<string, number>();
-        map.set(b.symbol, inner);
+      let list = map.get(b.symbol);
+      if (!list) {
+        list = [];
+        map.set(b.symbol, list);
       }
-      inner.set(b.priceDate, b.closePrice);
+      list.push({
+        priceDate: b.priceDate,
+        closePrice: b.closePrice,
+        currency: b.currency ?? (b.symbol === 'WIG20' ? 'PLN' : 'USD'),
+      });
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => a.priceDate.localeCompare(b.priceDate));
     }
     return map;
   }, [workspace.benchmarks]);
 
   const chartSeries = useMemo(() => {
-    const snaps = view.scopeSnapshots;
-    if (snaps.length === 0) return [];
-    const latestDate = snaps[snaps.length - 1].snapshotDate;
+    const sourceSnaps =
+      isNative && view.nativeMetrics
+        ? view.nativeMetrics.snapshots.map((s) => ({
+            snapshotDate: s.snapshotDate,
+            totalValue: s.totalValue,
+            netDeposits: s.netDeposits,
+            twrIndex: s.twrIndex,
+          }))
+        : view.scopeSnapshots.map((s) => ({
+            snapshotDate: s.snapshotDate,
+            totalValue: s.totalValuePln,
+            netDeposits: s.netDepositsPln,
+            twrIndex: s.twrIndex,
+          }));
+
+    if (sourceSnaps.length === 0) return [];
+    const latestDate = sourceSnaps[sourceSnaps.length - 1].snapshotDate;
     const cutoff = getCutoffDate(timeframe, latestDate);
-    const filtered = snaps.filter((s) => s.snapshotDate >= cutoff);
+    const filtered = sourceSnaps.filter((s) => s.snapshotDate >= cutoff);
     if (filtered.length === 0) return [];
 
-    const baseTwr = filtered[0].twrIndex || 100;
+    const findBenchDisplayPrice = (sym: string, isoDate: string): number | null => {
+      const list = benchmarkSortedMap.get(sym);
+      if (!list || list.length === 0) return null;
+      let lo = 0;
+      let hi = list.length - 1;
+      let best = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (list[mid].priceDate <= isoDate) {
+          best = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      if (best < 0) return null;
+      const bar = list[best];
+      const benchCur = bar.currency.toUpperCase();
+      const tgtCur = displayCurrency.toUpperCase();
+      if (benchCur === tgtCur) return bar.closePrice;
+      const fromToPln =
+        benchCur === 'PLN' ? 1 : findFxOnOrBefore(fxIndex, benchCur, isoDate).rateToPln;
+      const tgtToPln =
+        tgtCur === 'PLN' ? 1 : findFxOnOrBefore(fxIndex, tgtCur, isoDate).rateToPln;
+      return tgtToPln > 0 ? (bar.closePrice * fromToPln) / tgtToPln : bar.closePrice;
+    };
+
     const findBenchBase = (sym: string): number | null => {
-      const m = benchmarkIndexMap.get(sym);
-      if (!m) return null;
       for (const s of filtered) {
-        const val = m.get(s.snapshotDate);
+        const val = findBenchDisplayPrice(sym, s.snapshotDate);
         if (val && val > 0) return val;
       }
       return null;
     };
 
+    const baseTwr = filtered[0].twrIndex || 100;
     const spBase = findBenchBase('^GSPC');
     const wigBase = findBenchBase('WIG20');
     const acwiBase = findBenchBase('ISAC.L');
 
-    let lastSp = spBase;
-    let lastWig = wigBase;
-    let lastAcwi = acwiBase;
-
     return filtered.map((s) => {
-      const curSp = benchmarkIndexMap.get('^GSPC')?.get(s.snapshotDate) ?? lastSp;
-      const curWig = benchmarkIndexMap.get('WIG20')?.get(s.snapshotDate) ?? lastWig;
-      const curAcwi = benchmarkIndexMap.get('ISAC.L')?.get(s.snapshotDate) ?? lastAcwi;
-      if (curSp) lastSp = curSp;
-      if (curWig) lastWig = curWig;
-      if (curAcwi) lastAcwi = curAcwi;
+      const curSp = findBenchDisplayPrice('^GSPC', s.snapshotDate);
+      const curWig = findBenchDisplayPrice('WIG20', s.snapshotDate);
+      const curAcwi = findBenchDisplayPrice('ISAC.L', s.snapshotDate);
 
       return {
         date: s.snapshotDate,
-        totalValuePln: Number(s.totalValuePln.toFixed(2)),
-        netDepositsPln: Number(s.netDepositsPln.toFixed(2)),
+        totalValue: Number(s.totalValue.toFixed(2)),
+        netDeposits: Number(s.netDeposits.toFixed(2)),
         portfolioTwrPct: Number((((s.twrIndex / baseTwr) - 1) * 100).toFixed(2)),
         sp500Pct: spBase && curSp ? Number((((curSp / spBase) - 1) * 100).toFixed(2)) : null,
         wig20Pct: wigBase && curWig ? Number((((curWig / wigBase) - 1) * 100).toFixed(2)) : null,
         acwiPct: acwiBase && curAcwi ? Number((((curAcwi / acwiBase) - 1) * 100).toFixed(2)) : null,
       };
     });
-  }, [view.scopeSnapshots, timeframe, benchmarkIndexMap]);
+  }, [view.scopeSnapshots, view.nativeMetrics, isNative, displayCurrency, timeframe, benchmarkSortedMap, fxIndex]);
 
   const allocationData = useMemo(() => {
     const agg = new Map<string, number>();
+    const posVal = (p: OpenPositionSummary) =>
+      isNative ? p.marketValueAccount : p.marketValuePln;
+    const cashVal =
+      isNative && view.nativeMetrics ? view.nativeMetrics.cash : view.fifo.cashTotalPln;
+
     if (allocMode === 'category') {
       for (const p of view.fifo.openPositions) {
         const label = CATEGORY_LABELS[p.category] ?? p.category;
-        agg.set(label, (agg.get(label) ?? 0) + p.marketValuePln);
+        agg.set(label, (agg.get(label) ?? 0) + posVal(p));
       }
-      if (view.fifo.cashTotalPln > 1) {
-        agg.set('Gotówka', (agg.get('Gotówka') ?? 0) + view.fifo.cashTotalPln);
+      if (cashVal > 1) {
+        agg.set('Gotówka', (agg.get('Gotówka') ?? 0) + cashVal);
       }
     } else if (allocMode === 'currency') {
       for (const p of view.fifo.openPositions) {
-        agg.set(p.instrumentCurrency, (agg.get(p.instrumentCurrency) ?? 0) + p.marketValuePln);
+        agg.set(p.instrumentCurrency, (agg.get(p.instrumentCurrency) ?? 0) + posVal(p));
       }
-      if (view.fifo.cashTotalPln > 1) {
-        agg.set('Gotówka', (agg.get('Gotówka') ?? 0) + view.fifo.cashTotalPln);
+      if (cashVal > 1) {
+        agg.set('Gotówka', (agg.get('Gotówka') ?? 0) + cashVal);
       }
     } else if (allocMode === 'account') {
       for (const p of view.fifo.openPositions) {
-        agg.set(p.accountName, (agg.get(p.accountName) ?? 0) + p.marketValuePln);
+        agg.set(p.accountName, (agg.get(p.accountName) ?? 0) + posVal(p));
       }
     } else {
-      const sorted = [...view.fifo.openPositions].sort((a, b) => b.marketValuePln - a.marketValuePln);
+      const sorted = [...view.fifo.openPositions].sort((a, b) => posVal(b) - posVal(a));
       let other = 0;
       sorted.forEach((p, idx) => {
-        if (idx < 7) agg.set(p.brokerTicker, p.marketValuePln);
-        else other += p.marketValuePln;
+        if (idx < 7) agg.set(p.brokerTicker, posVal(p));
+        else other += posVal(p);
       });
       if (other > 0) agg.set('Pozostałe', other);
     }
@@ -200,17 +251,19 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
         pct: total > 0 ? (value / total) * 100 : 0,
       }))
       .sort((a, b) => b.value - a.value);
-  }, [view.fifo, allocMode]);
+  }, [view.fifo, view.nativeMetrics, isNative, allocMode]);
 
   const topPerformers = useMemo(() => {
-    const byProfit = [...view.fifo.openPositions].sort(
-      (a, b) => b.unrealizedPnlPln - a.unrealizedPnlPln
+    const byProfit = [...view.fifo.openPositions].sort((a, b) =>
+      isNative
+        ? b.unrealizedPnlAccount - a.unrealizedPnlAccount
+        : b.unrealizedPnlPln - a.unrealizedPnlPln
     );
     return {
       best: byProfit.slice(0, 4),
       worst: [...byProfit].reverse().slice(0, 4),
     };
-  }, [view.fifo.openPositions]);
+  }, [view.fifo.openPositions, isNative]);
 
   const recentTxs = useMemo(() => {
     const accMap = new Map(workspace.accounts.map((a) => [a.id, a]));
@@ -254,11 +307,30 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
     .map((a) => `${a.name}: ${formatNumber(view.fifo.cashByAccount.get(a.id) ?? 0, 2)} ${a.currency}`)
     .join(' • ');
 
-  const fxCashDiffPln =
-    view.totalProfitPln -
-    (view.fifo.unrealizedPnlTotalPln +
-      view.fifo.realizedPnlTotalPln +
-      view.divReport.totalPassiveIncomeNetPln);
+  const nm = isNative ? view.nativeMetrics : null;
+  const totalValueDisplay = nm ? nm.totalValue : view.fifo.totalValuePln;
+  const investedValueDisplay = nm ? nm.investedValue : view.fifo.investedValuePln;
+  const cashTotalDisplay = nm ? nm.cash : view.fifo.cashTotalPln;
+  const netDepositsDisplay = nm ? nm.netDeposits : view.netDepositsPln;
+  const totalProfitDisplay = nm ? nm.totalProfit : view.totalProfitPln;
+  const totalProfitPctDisplay = nm ? nm.totalProfitPct : view.totalProfitPct;
+  const unrealizedDisplay = nm ? nm.unrealizedPnl : view.fifo.unrealizedPnlTotalPln;
+  const realizedDisplay = nm ? nm.realizedPnl : view.fifo.realizedPnlTotalPln;
+  const passiveIncomeDisplay = nm ? nm.passiveIncomeNet : view.divReport.totalPassiveIncomeNetPln;
+  const dividendsNetDisplay = nm ? nm.dividendsNet : view.divReport.totalNetDividendsPln;
+  const whtDisplay = nm ? nm.wht : view.divReport.totalWhtPln;
+  const twrPctDisplay = nm ? nm.twrPct : view.twrPct;
+  const xirrPctDisplay = nm ? nm.xirrPct : view.xirrPct;
+
+  const fxCashDiffDisplay =
+    totalProfitDisplay - (unrealizedDisplay + realizedDisplay + passiveIncomeDisplay);
+
+  const fxContextText = (() => {
+    const info = view.nativeMetrics;
+    if (!info || !info.weightedDepositFxToPln || info.weightedDepositFxToPln <= 0) return null;
+    const fxChangePct = ((info.currentFxToPln / info.weightedDepositFxToPln) - 1) * 100;
+    return `Śr. kurs wpłat: ${formatNumber(info.weightedDepositFxToPln, 4)} zł/${info.currency} → Dziś: ${formatNumber(info.currentFxToPln, 4)} zł/${info.currency} (${formatPct(fxChangePct)})`;
+  })();
 
   return (
     <div className="space-y-6">
@@ -267,11 +339,15 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-white">Pulpit portfela</h1>
           <p className="text-xs text-slate-400">
-            Skonsolidowana wycena w PLN na podstawie księgi operacji FIFO i kursów NBP
+            {isNative
+              ? `Wycena w walucie konta (${displayCurrency}) • ${fxContextText ?? 'Księga FIFO'}`
+              : fxContextText
+                ? `Skonsolidowana wycena w PLN • ${fxContextText}`
+                : 'Skonsolidowana wycena w PLN na podstawie księgi operacji FIFO i kursów NBP'}
           </p>
         </div>
 
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => setScopeKey('ALL')}
@@ -299,6 +375,34 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
               {acc.name}
             </button>
           ))}
+          {view.nativeMetrics && (
+            <div className="ml-1 flex rounded-xl border border-slate-800 bg-slate-900 p-0.5">
+              <button
+                type="button"
+                onClick={() => setCurrencyMode('PLN')}
+                className={cn(
+                  'rounded-lg px-2.5 py-1 text-xs font-semibold transition',
+                  !isNative
+                    ? 'bg-slate-800 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                )}
+              >
+                PLN
+              </button>
+              <button
+                type="button"
+                onClick={() => setCurrencyMode('ACCOUNT')}
+                className={cn(
+                  'rounded-lg px-2.5 py-1 text-xs font-semibold transition',
+                  isNative
+                    ? 'bg-blue-500 text-slate-950'
+                    : 'text-slate-400 hover:text-slate-200'
+                )}
+              >
+                {view.nativeMetrics.currency}
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
@@ -310,11 +414,11 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
             <Wallet className="h-4 w-4 text-emerald-400" />
           </div>
           <div className="mt-2 text-2xl font-bold tracking-tight text-white tabular-nums">
-            {formatCurrency(view.fifo.totalValuePln, 'PLN')}
+            {formatCurrency(totalValueDisplay, displayCurrency)}
           </div>
           <div className="mt-1.5 text-xs text-slate-400 tabular-nums">
-            Aktywa: {formatCurrency(view.fifo.investedValuePln, 'PLN')} • Gotówka:{' '}
-            {formatCurrency(view.fifo.cashTotalPln, 'PLN')}
+            Aktywa: {formatCurrency(investedValueDisplay, displayCurrency)} • Gotówka:{' '}
+            {formatCurrency(cashTotalDisplay, displayCurrency)}
           </div>
         </div>
 
@@ -324,19 +428,19 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
             <PiggyBank className="h-4 w-4 text-blue-400" />
           </div>
           <div className="mt-2 text-2xl font-bold tracking-tight text-white tabular-nums">
-            {formatCurrency(view.netDepositsPln, 'PLN')}
+            {formatCurrency(netDepositsDisplay, displayCurrency)}
           </div>
           <div className="mt-1.5 text-xs text-slate-400">
             {scopeKey === 'ALL'
               ? 'Z wyłączeniem transferów wewnętrznych'
-              : 'Wpłaty minus wypłaty dla wybranego konta'}
+              : `Wpłaty minus wypłaty (${displayCurrency})`}
           </div>
         </div>
 
         <div className="rounded-2xl border border-slate-800/80 bg-slate-900/70 p-5">
           <div className="flex items-center justify-between text-xs font-medium text-slate-400">
             <span>Zysk całkowity (Total Return)</span>
-            {view.totalProfitPln >= 0 ? (
+            {totalProfitDisplay >= 0 ? (
               <ArrowUpRight className="h-4 w-4 text-emerald-400" />
             ) : (
               <ArrowDownRight className="h-4 w-4 text-rose-400" />
@@ -345,41 +449,41 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
           <div
             className={cn(
               'mt-2 flex items-baseline gap-2 text-2xl font-bold tracking-tight tabular-nums',
-              view.totalProfitPln >= 0 ? 'text-emerald-400' : 'text-rose-400'
+              totalProfitDisplay >= 0 ? 'text-emerald-400' : 'text-rose-400'
             )}
           >
-            <span>{formatCurrency(view.totalProfitPln, 'PLN')}</span>
-            <span className="text-sm font-semibold">{formatPct(view.totalProfitPct)}</span>
+            <span>{formatCurrency(totalProfitDisplay, displayCurrency)}</span>
+            <span className="text-sm font-semibold">{formatPct(totalProfitPctDisplay)}</span>
           </div>
           <div className="mt-1.5 text-xs text-slate-400 tabular-nums">
-            Niezreal.: {formatCurrency(view.fifo.unrealizedPnlTotalPln)} • Zreal.:{' '}
-            {formatCurrency(view.fifo.realizedPnlTotalPln)} • Dywid.:{' '}
-            {formatCurrency(view.divReport.totalPassiveIncomeNetPln)}
-            {Math.abs(fxCashDiffPln) >= 1 &&
-              ` • FX/Spread: ${formatCurrency(fxCashDiffPln)}`}
+            Niezreal.: {formatCurrency(unrealizedDisplay, displayCurrency)} • Zreal.:{' '}
+            {formatCurrency(realizedDisplay, displayCurrency)} • Dywid.:{' '}
+            {formatCurrency(passiveIncomeDisplay, displayCurrency)}
+            {Math.abs(fxCashDiffDisplay) >= (isNative ? 0.05 : 1) &&
+              ` • FX/Spread: ${formatCurrency(fxCashDiffDisplay, displayCurrency)}`}
           </div>
         </div>
 
         <div className="rounded-2xl border border-slate-800/80 bg-slate-900/70 p-5">
           <div className="flex items-center justify-between text-xs font-medium text-slate-400">
-            <span>Stopa zwrotu TWR / XIRR</span>
+            <span>Stopa zwrotu TWR / XIRR ({displayCurrency})</span>
             <TrendingUp className="h-4 w-4 text-violet-400" />
           </div>
           <div className="mt-2 flex items-baseline gap-3 tabular-nums">
             <span
               className={cn(
                 'text-2xl font-bold tracking-tight',
-                view.twrPct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                twrPctDisplay >= 0 ? 'text-emerald-400' : 'text-rose-400'
               )}
             >
-              {formatPct(view.twrPct)}
+              {formatPct(twrPctDisplay)}
             </span>
             <span className="text-xs text-slate-400">TWR</span>
           </div>
           <div className="mt-1.5 text-xs text-slate-400 tabular-nums">
             XIRR (rocznie):{' '}
             <span className="font-medium text-slate-200">
-              {view.xirrPct !== null ? formatPct(view.xirrPct) : '—'}
+              {xirrPctDisplay !== null ? formatPct(xirrPctDisplay) : '—'}
             </span>
           </div>
         </div>
@@ -390,11 +494,11 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
             <Coins className="h-4 w-4 text-amber-400" />
           </div>
           <div className="mt-2 text-2xl font-bold tracking-tight text-amber-300 tabular-nums">
-            {formatCurrency(view.divReport.totalPassiveIncomeNetPln, 'PLN')}
+            {formatCurrency(passiveIncomeDisplay, displayCurrency)}
           </div>
           <div className="mt-1.5 text-xs text-slate-400 tabular-nums">
-            Dywidendy netto: {formatCurrency(view.divReport.totalNetDividendsPln)} • WHT:{' '}
-            {formatCurrency(view.divReport.totalWhtPln)}
+            Dywidendy netto: {formatCurrency(dividendsNetDisplay, displayCurrency)} • WHT:{' '}
+            {formatCurrency(whtDisplay, displayCurrency)}
           </div>
         </div>
 
@@ -404,10 +508,12 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
             <Wallet className="h-4 w-4 text-cyan-400" />
           </div>
           <div className="mt-2 text-2xl font-bold tracking-tight text-white tabular-nums">
-            {formatCurrency(view.fifo.cashTotalPln, 'PLN')}
+            {formatCurrency(cashTotalDisplay, displayCurrency)}
           </div>
           <div className="mt-1.5 truncate text-xs text-slate-400" title={cashBreakdown}>
-            {cashBreakdown || '—'}
+            {isNative
+              ? `Równowartość: ${formatCurrency(view.fifo.cashTotalPln, 'PLN')}`
+              : cashBreakdown || '—'}
           </div>
         </div>
       </div>
@@ -481,7 +587,11 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
                   <XAxis dataKey="date" tick={{ fill: '#94a3b8', fontSize: 11 }} minTickGap={30} />
                   <YAxis
                     tick={{ fill: '#94a3b8', fontSize: 11 }}
-                    tickFormatter={(v: number) => `${Math.round(v / 1000)}k`}
+                    tickFormatter={(v: number) =>
+                      Math.abs(v) < 10000
+                        ? `${(v / 1000).toFixed(1).replace('.', ',')}k`
+                        : `${Math.round(v / 1000)}k`
+                    }
                     width={48}
                   />
                   <Tooltip
@@ -492,25 +602,25 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
                       fontSize: '12px',
                     }}
                     formatter={(val, name) => [
-                      formatCurrency(Number(val), 'PLN'),
-                      name === 'totalValuePln' ? 'Wartość portfela' : 'Wpłaty netto',
+                      formatCurrency(Number(val), displayCurrency),
+                      name === 'totalValue' ? 'Wartość portfela' : 'Wpłaty netto',
                     ]}
                   />
                   <Legend
                     formatter={(v) =>
-                      v === 'totalValuePln' ? 'Wartość portfela' : 'Wpłaty netto'
+                      v === 'totalValue' ? 'Wartość portfela' : 'Wpłaty netto'
                     }
                   />
                   <Area
                     type="monotone"
-                    dataKey="totalValuePln"
+                    dataKey="totalValue"
                     stroke="#10b981"
                     strokeWidth={2}
                     fill="url(#valGrad)"
                   />
                   <Area
                     type="monotone"
-                    dataKey="netDepositsPln"
+                    dataKey="netDeposits"
                     stroke="#64748b"
                     strokeWidth={1.5}
                     strokeDasharray="4 4"
@@ -537,10 +647,10 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
                     }}
                     formatter={(val, name) => {
                       const labels: Record<string, string> = {
-                        portfolioTwrPct: 'Twój portfel (TWR)',
-                        sp500Pct: 'S&P 500',
-                        wig20Pct: 'WIG20',
-                        acwiPct: 'MSCI ACWI',
+                        portfolioTwrPct: `Twój portfel (TWR ${displayCurrency})`,
+                        sp500Pct: `S&P 500 (${displayCurrency})`,
+                        wig20Pct: `WIG20 (${displayCurrency})`,
+                        acwiPct: `MSCI ACWI (${displayCurrency})`,
                       };
                       return [`${Number(val).toFixed(2)}%`, labels[String(name)] ?? String(name)];
                     }}
@@ -548,10 +658,10 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
                   <Legend
                     formatter={(v) => {
                       const labels: Record<string, string> = {
-                        portfolioTwrPct: 'Portfel (TWR)',
-                        sp500Pct: 'S&P 500',
-                        wig20Pct: 'WIG20',
-                        acwiPct: 'MSCI ACWI',
+                        portfolioTwrPct: `Portfel (TWR ${displayCurrency})`,
+                        sp500Pct: `S&P 500 (${displayCurrency})`,
+                        wig20Pct: `WIG20 (${displayCurrency})`,
+                        acwiPct: `MSCI ACWI (${displayCurrency})`,
                       };
                       return labels[v] ?? v;
                     }}
@@ -631,7 +741,7 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
                     borderRadius: '0.75rem',
                     fontSize: '12px',
                   }}
-                  formatter={(v) => formatCurrency(Number(v), 'PLN')}
+                  formatter={(v) => formatCurrency(Number(v), displayCurrency)}
                 />
               </PieChart>
             </ResponsiveContainer>
@@ -668,65 +778,83 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
           <div className="grid gap-4 sm:grid-cols-2">
             <div>
               <div className="mb-2 text-[11px] font-medium uppercase tracking-wider text-emerald-400">
-                Liderzy (PLN)
+                Liderzy ({displayCurrency})
               </div>
               <div className="space-y-2">
-                {topPerformers.best.map((p) => (
-                  <div
-                    key={`${p.accountId}-${p.instrumentId}`}
-                    className="flex items-center justify-between rounded-xl bg-slate-950/60 px-3 py-2 text-xs"
-                  >
-                    <div className="min-w-0">
-                      <div className="font-medium text-white">{p.brokerTicker}</div>
-                      <div className="truncate text-[11px] text-slate-400">{p.accountName}</div>
-                    </div>
-                    <div className="text-right tabular-nums">
-                      <div className="font-medium text-emerald-400">
-                        {formatCurrency(p.unrealizedPnlPln)}
+                {topPerformers.best.map((p) => {
+                  const pnl = isNative ? p.unrealizedPnlAccount : p.unrealizedPnlPln;
+                  const pnlPct = isNative ? p.unrealizedPnlInstPct : p.unrealizedPnlPct;
+                  return (
+                    <div
+                      key={`${p.accountId}-${p.instrumentId}`}
+                      className="flex items-center justify-between rounded-xl bg-slate-950/60 px-3 py-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-medium text-white">{p.brokerTicker}</div>
+                        <div className="truncate text-[11px] text-slate-400">{p.accountName}</div>
                       </div>
-                      <div className="text-[11px] text-emerald-500">
-                        {formatPct(p.unrealizedPnlPct)}
+                      <div className="text-right tabular-nums">
+                        <div
+                          className={cn(
+                            'font-medium',
+                            pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                          )}
+                        >
+                          {formatCurrency(pnl, displayCurrency)}
+                        </div>
+                        <div
+                          className={cn(
+                            'text-[11px]',
+                            pnlPct >= 0 ? 'text-emerald-500' : 'text-rose-500'
+                          )}
+                        >
+                          {formatPct(pnlPct)}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
 
             <div>
               <div className="mb-2 text-[11px] font-medium uppercase tracking-wider text-rose-400">
-                Maruderzy (PLN)
+                Maruderzy ({displayCurrency})
               </div>
               <div className="space-y-2">
-                {topPerformers.worst.map((p) => (
-                  <div
-                    key={`${p.accountId}-${p.instrumentId}`}
-                    className="flex items-center justify-between rounded-xl bg-slate-950/60 px-3 py-2 text-xs"
-                  >
-                    <div className="min-w-0">
-                      <div className="font-medium text-white">{p.brokerTicker}</div>
-                      <div className="truncate text-[11px] text-slate-400">{p.accountName}</div>
-                    </div>
-                    <div className="text-right tabular-nums">
-                      <div
-                        className={cn(
-                          'font-medium',
-                          p.unrealizedPnlPln >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                        )}
-                      >
-                        {formatCurrency(p.unrealizedPnlPln)}
+                {topPerformers.worst.map((p) => {
+                  const pnl = isNative ? p.unrealizedPnlAccount : p.unrealizedPnlPln;
+                  const pnlPct = isNative ? p.unrealizedPnlInstPct : p.unrealizedPnlPct;
+                  return (
+                    <div
+                      key={`${p.accountId}-${p.instrumentId}`}
+                      className="flex items-center justify-between rounded-xl bg-slate-950/60 px-3 py-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-medium text-white">{p.brokerTicker}</div>
+                        <div className="truncate text-[11px] text-slate-400">{p.accountName}</div>
                       </div>
-                      <div
-                        className={cn(
-                          'text-[11px]',
-                          p.unrealizedPnlPct >= 0 ? 'text-emerald-500' : 'text-rose-500'
-                        )}
-                      >
-                        {formatPct(p.unrealizedPnlPct)}
+                      <div className="text-right tabular-nums">
+                        <div
+                          className={cn(
+                            'font-medium',
+                            pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                          )}
+                        >
+                          {formatCurrency(pnl, displayCurrency)}
+                        </div>
+                        <div
+                          className={cn(
+                            'text-[11px]',
+                            pnlPct >= 0 ? 'text-emerald-500' : 'text-rose-500'
+                          )}
+                        >
+                          {formatPct(pnlPct)}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           </div>

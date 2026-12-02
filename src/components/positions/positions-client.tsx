@@ -49,10 +49,21 @@ export function PositionsClient({ workspace }: { workspace: LoadedUserWorkspace 
     });
   }, [fifo.openPositions, search, sortKey, sortDesc]);
 
+  const selectedAccount = useMemo(
+    () =>
+      accountFilter === 'ALL'
+        ? null
+        : (workspace.accounts.find((a) => a.id === accountFilter) ?? null),
+    [workspace.accounts, accountFilter]
+  );
+
   const openSummary = useMemo(() => {
     let valuePln = 0;
     let costPln = 0;
     let pnlPln = 0;
+    let valueAccount = 0;
+    let costAccount = 0;
+    let pnlAccount = 0;
     let marketPnlPln = 0;
     let fxPnlPln = 0;
     let dividendsPln = 0;
@@ -60,6 +71,9 @@ export function PositionsClient({ workspace }: { workspace: LoadedUserWorkspace 
       valuePln += p.marketValuePln;
       costPln += p.totalCostPln;
       pnlPln += p.unrealizedPnlPln;
+      valueAccount += p.marketValueAccount;
+      costAccount += p.totalCostAccount;
+      pnlAccount += p.unrealizedPnlAccount;
       marketPnlPln += p.marketPnlPln;
       fxPnlPln += p.fxPnlPln;
       dividendsPln += p.totalDividendsPln;
@@ -69,6 +83,10 @@ export function PositionsClient({ workspace }: { workspace: LoadedUserWorkspace 
       costPln,
       pnlPln,
       pnlPct: costPln > 0 ? (pnlPln / costPln) * 100 : 0,
+      valueAccount,
+      costAccount,
+      pnlAccount,
+      pnlAccountPct: costAccount > 0 ? (pnlAccount / costAccount) * 100 : 0,
       marketPnlPln,
       fxPnlPln,
       dividendsPln,
@@ -167,12 +185,22 @@ export function PositionsClient({ workspace }: { workspace: LoadedUserWorkspace 
               <div className="mt-1 text-sm font-bold text-white tabular-nums">
                 {formatCurrency(openSummary.valuePln)}
               </div>
+              {selectedAccount && selectedAccount.currency !== 'PLN' && (
+                <div className="mt-0.5 text-[10px] text-slate-400 tabular-nums">
+                  {formatCurrency(openSummary.valueAccount, selectedAccount.currency)}
+                </div>
+              )}
             </div>
             <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3">
               <div className="text-[11px] text-slate-400">Koszt zakupu PLN</div>
               <div className="mt-1 text-sm font-bold text-slate-200 tabular-nums">
                 {formatCurrency(openSummary.costPln)}
               </div>
+              {selectedAccount && selectedAccount.currency !== 'PLN' && (
+                <div className="mt-0.5 text-[10px] text-slate-400 tabular-nums">
+                  {formatCurrency(openSummary.costAccount, selectedAccount.currency)}
+                </div>
+              )}
             </div>
             <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3">
               <div className="text-[11px] text-slate-400">Zysk niezrealizowany</div>
@@ -184,6 +212,17 @@ export function PositionsClient({ workspace }: { workspace: LoadedUserWorkspace 
               >
                 {formatCurrency(openSummary.pnlPln)} ({formatPct(openSummary.pnlPct)})
               </div>
+              {selectedAccount && selectedAccount.currency !== 'PLN' && (
+                <div
+                  className={cn(
+                    'mt-0.5 text-[10px] tabular-nums',
+                    openSummary.pnlAccount >= 0 ? 'text-emerald-500/80' : 'text-rose-400/80'
+                  )}
+                >
+                  {formatCurrency(openSummary.pnlAccount, selectedAccount.currency)} (
+                  {formatPct(openSummary.pnlAccountPct)})
+                </div>
+              )}
             </div>
             <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3">
               <div className="text-[11px] text-slate-400">Łączny efekt ceny</div>
@@ -382,10 +421,20 @@ export function PositionsClient({ workspace }: { workspace: LoadedUserWorkspace 
                     {c.isCfd ? 'CFD' : formatNumber(c.quantity, 4)}
                   </td>
                   <td className="px-3 py-3 text-right tabular-nums text-slate-300">
-                    {formatCurrency(c.costPln)}
+                    <div>{formatCurrency(c.costPln)}</div>
+                    {c.accountCurrency !== 'PLN' && (
+                      <div className="text-[10px] text-slate-500">
+                        {formatCurrency(c.costAccount, c.accountCurrency)}
+                      </div>
+                    )}
                   </td>
                   <td className="px-3 py-3 text-right tabular-nums text-slate-200">
-                    {formatCurrency(c.proceedsPln)}
+                    <div>{formatCurrency(c.proceedsPln)}</div>
+                    {c.accountCurrency !== 'PLN' && (
+                      <div className="text-[10px] text-slate-500">
+                        {formatCurrency(c.proceedsAccount, c.accountCurrency)}
+                      </div>
+                    )}
                   </td>
                   <td
                     className={cn(
@@ -396,6 +445,16 @@ export function PositionsClient({ workspace }: { workspace: LoadedUserWorkspace 
                     <div>{formatCurrency(c.realizedPnlPln)}</div>
                     {!c.isCfd && c.costPln > 0 && (
                       <div className="text-[11px]">{formatPct(c.realizedPnlPct)}</div>
+                    )}
+                    {c.accountCurrency !== 'PLN' && (
+                      <div
+                        className={cn(
+                          'text-[10px] font-normal',
+                          c.realizedPnlAccount >= 0 ? 'text-emerald-500/80' : 'text-rose-400/80'
+                        )}
+                      >
+                        {formatCurrency(c.realizedPnlAccount, c.accountCurrency)}
+                      </div>
                     )}
                   </td>
                 </tr>

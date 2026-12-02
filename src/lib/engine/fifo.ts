@@ -159,6 +159,7 @@ export interface FifoComputationResult {
   openPositions: OpenPositionSummary[];
   closedTrades: ClosedTradeSummary[];
   cashByAccount: Map<string, number>;
+  realizedPnlByAccount: Map<string, number>;
   cashTotalPln: number;
   realizedPnlTotalPln: number;
   unrealizedPnlTotalPln: number;
@@ -188,6 +189,7 @@ export function computeFifoPortfolio(params: {
 
   const lotsMap = new Map<string, FifoLot[]>();
   const cashByAccount = new Map<string, number>();
+  const realizedPnlByAccount = new Map<string, number>();
   const dividendsByAccInstPln = new Map<string, number>();
   const closedTrades: ClosedTradeSummary[] = [];
   let realizedPnlTotalPln = 0;
@@ -195,6 +197,7 @@ export function computeFifoPortfolio(params: {
   for (const acc of params.accounts) {
     if (!params.accountFilterId || acc.id === params.accountFilterId) {
       cashByAccount.set(acc.id, 0);
+      realizedPnlByAccount.set(acc.id, 0);
     }
   }
 
@@ -243,7 +246,8 @@ export function computeFifoPortfolio(params: {
       const sellQty = tx.quantity ?? 0;
       const key = `${acc.id}::${inst.id}`;
       const lots = lotsMap.get(key) ?? [];
-      const totalProceedsPln = Math.max(0, tx.amount) * accFxAtTx;
+      const totalProceedsAccount = Math.max(0, tx.amount);
+      const totalProceedsPln = totalProceedsAccount * accFxAtTx;
 
       let remainingToSell = sellQty;
       for (const lot of lots) {
@@ -255,16 +259,21 @@ export function computeFifoPortfolio(params: {
         remainingToSell -= matchedQty;
 
         const fraction = sellQty > 0 ? matchedQty / sellQty : 0;
+        const proceedsAccount = totalProceedsAccount * fraction;
+        const costAccount = matchedQty * lot.unitCostAccount;
+        const pnlAccount = proceedsAccount - costAccount;
         const proceedsPln = totalProceedsPln * fraction;
         const costPln = matchedQty * lot.unitCostPln;
         const pnlPln = proceedsPln - costPln;
         realizedPnlTotalPln += pnlPln;
+        realizedPnlByAccount.set(acc.id, (realizedPnlByAccount.get(acc.id) ?? 0) + pnlAccount);
 
         closedTrades.push({
           sellTransactionId: tx.id,
           buyTransactionId: lot.buyTransactionId,
           accountId: acc.id,
           accountName: acc.name,
+          accountCurrency: acc.currency,
           taxWrapper: acc.taxWrapper,
           instrumentId: inst.id,
           brokerTicker: inst.brokerTicker,
@@ -278,6 +287,9 @@ export function computeFifoPortfolio(params: {
           costPln,
           proceedsPln,
           realizedPnlPln: pnlPln,
+          costAccount,
+          proceedsAccount,
+          realizedPnlAccount: pnlAccount,
           realizedPnlPct: costPln > 0 ? (pnlPln / costPln) * 100 : 0,
           currency: inst.currency,
           isCfd: false,
@@ -286,13 +298,16 @@ export function computeFifoPortfolio(params: {
 
       if (remainingToSell > 1e-6) {
         const fraction = sellQty > 0 ? remainingToSell / sellQty : 0;
+        const proceedsAccount = totalProceedsAccount * fraction;
         const proceedsPln = totalProceedsPln * fraction;
         realizedPnlTotalPln += proceedsPln;
+        realizedPnlByAccount.set(acc.id, (realizedPnlByAccount.get(acc.id) ?? 0) + proceedsAccount);
         closedTrades.push({
           sellTransactionId: tx.id,
           buyTransactionId: null,
           accountId: acc.id,
           accountName: acc.name,
+          accountCurrency: acc.currency,
           taxWrapper: acc.taxWrapper,
           instrumentId: inst.id,
           brokerTicker: inst.brokerTicker,
@@ -306,6 +321,9 @@ export function computeFifoPortfolio(params: {
           costPln: 0,
           proceedsPln,
           realizedPnlPln: proceedsPln,
+          costAccount: 0,
+          proceedsAccount,
+          realizedPnlAccount: proceedsAccount,
           realizedPnlPct: 0,
           currency: inst.currency,
           isCfd: false,
@@ -327,12 +345,14 @@ export function computeFifoPortfolio(params: {
     if (tx.type === 'cfd_close' || tx.type === 'cfd_swap') {
       const pnlPln = tx.amount * accFxAtTx;
       realizedPnlTotalPln += pnlPln;
+      realizedPnlByAccount.set(acc.id, (realizedPnlByAccount.get(acc.id) ?? 0) + tx.amount);
       if (tx.type === 'cfd_close') {
         closedTrades.push({
           sellTransactionId: tx.id,
           buyTransactionId: null,
           accountId: acc.id,
           accountName: acc.name,
+          accountCurrency: acc.currency,
           taxWrapper: acc.taxWrapper,
           instrumentId: inst?.id ?? null,
           brokerTicker: inst?.brokerTicker ?? 'CFD',
@@ -346,6 +366,9 @@ export function computeFifoPortfolio(params: {
           costPln: 0,
           proceedsPln: pnlPln,
           realizedPnlPln: pnlPln,
+          costAccount: 0,
+          proceedsAccount: tx.amount,
+          realizedPnlAccount: tx.amount,
           realizedPnlPct: 0,
           currency: acc.currency,
           isCfd: true,
@@ -379,6 +402,7 @@ export function computeFifoPortfolio(params: {
     if (totalQty <= 1e-7) continue;
 
     const totalCostInst = activeLots.reduce((s, l) => s + l.remainingQty * l.unitCostInst, 0);
+    const totalCostAccount = activeLots.reduce((s, l) => s + l.remainingQty * l.unitCostAccount, 0);
     const totalCostPln = activeLots.reduce((s, l) => s + l.remainingQty * l.unitCostPln, 0);
     const avgCostInst = totalCostInst / totalQty;
     const avgCostPln = totalCostPln / totalQty;
@@ -387,11 +411,19 @@ export function computeFifoPortfolio(params: {
     const currentPriceInst =
       quoted.closePrice ?? inst.lastKnownPrice ?? (avgCostInst > 0 ? avgCostInst : 0);
     const currentFxToPln = findFxOnOrBefore(fxIndex, inst.currency, asOfDate).rateToPln;
+    const currentAccFx = findFxOnOrBefore(fxIndex, acc.currency, asOfDate).rateToPln;
 
     const marketValueInst = totalQty * currentPriceInst;
     const marketValuePln = marketValueInst * currentFxToPln;
+    const marketValueAccount =
+      acc.currency === inst.currency
+        ? marketValueInst
+        : currentAccFx > 0
+          ? marketValuePln / currentAccFx
+          : marketValuePln;
     const unrealizedPnlInst = marketValueInst - totalCostInst;
     const unrealizedPnlInstPct = totalCostInst > 0 ? (unrealizedPnlInst / totalCostInst) * 100 : 0;
+    const unrealizedPnlAccount = marketValueAccount - totalCostAccount;
     const unrealizedPnlPln = marketValuePln - totalCostPln;
     const unrealizedPnlPct = totalCostPln > 0 ? (unrealizedPnlPln / totalCostPln) * 100 : 0;
 
@@ -434,14 +466,17 @@ export function computeFifoPortfolio(params: {
       avgCostInst,
       avgCostPln,
       totalCostInst,
+      totalCostAccount,
       totalCostPln,
       currentPriceInst,
       currentPriceDate: quoted.priceDate,
       currentFxToPln,
       marketValueInst,
+      marketValueAccount,
       marketValuePln,
       unrealizedPnlInst,
       unrealizedPnlInstPct,
+      unrealizedPnlAccount,
       unrealizedPnlPln,
       unrealizedPnlPct,
       marketPnlPln,
@@ -465,6 +500,7 @@ export function computeFifoPortfolio(params: {
     openPositions,
     closedTrades,
     cashByAccount,
+    realizedPnlByAccount,
     cashTotalPln,
     realizedPnlTotalPln,
     unrealizedPnlTotalPln,
