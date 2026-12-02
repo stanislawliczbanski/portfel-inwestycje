@@ -2,27 +2,17 @@
 
 import { useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { Check, FileSpreadsheet, Landmark, Scale, SlidersHorizontal } from 'lucide-react';
+import { Check, FileSpreadsheet, Landmark, SlidersHorizontal } from 'lucide-react';
 import { buildDashboardView, type LoadedUserWorkspace } from '@/lib/engine/dashboard';
 import type {
   AccountRecord,
-  InstrumentCategory,
   InstrumentRecord,
   QuoteProvider,
   TaxWrapper,
 } from '@/lib/engine/types';
 import { cn, formatCurrency, formatNumber } from '@/lib/utils';
 
-type SettingsTab = 'accounts' | 'instruments' | 'rebalance' | 'pit38';
-
-const REBALANCE_CATEGORIES: { key: InstrumentCategory | 'cash'; label: string }[] = [
-  { key: 'etf', label: 'ETF' },
-  { key: 'stock', label: 'Akcje' },
-  { key: 'etn', label: 'ETN / Krypto' },
-  { key: 'bond', label: 'Obligacje' },
-  { key: 'cash', label: 'Gotówka' },
-  { key: 'other', label: 'Inne' },
-];
+type SettingsTab = 'accounts' | 'instruments' | 'pit38';
 
 export function SettingsClient({ workspace }: { workspace: LoadedUserWorkspace }) {
   const router = useRouter();
@@ -64,16 +54,6 @@ export function SettingsClient({ workspace }: { workspace: LoadedUserWorkspace }
     )
   );
 
-  const [targetPctMap, setTargetPctMap] = useState<Record<string, string>>(() => {
-    const initial: Record<string, string> = {};
-    for (const c of REBALANCE_CATEGORIES) initial[c.key] = '0';
-    for (const t of workspace.allocationTargets) {
-      if (t.targetType === 'category') initial[t.targetKey] = String(t.targetPct);
-    }
-    return initial;
-  });
-  const [plannedDeposit, setPlannedDeposit] = useState('2000');
-
   const view = useMemo(() => buildDashboardView(workspace, 'ALL'), [workspace]);
   const [selectedPitYear, setSelectedPitYear] = useState<number>(
     view.pit38[0]?.year ?? new Date().getFullYear()
@@ -82,39 +62,6 @@ export function SettingsClient({ workspace }: { workspace: LoadedUserWorkspace }
   const currentPitRow = useMemo(
     () => view.pit38.find((r) => r.year === selectedPitYear) ?? null,
     [view.pit38, selectedPitYear]
-  );
-
-  const rebalanceRows = useMemo(() => {
-    const currentByCat = new Map<string, number>();
-    for (const p of view.fifo.openPositions) {
-      currentByCat.set(p.category, (currentByCat.get(p.category) ?? 0) + p.marketValuePln);
-    }
-    currentByCat.set('cash', view.fifo.cashTotalPln);
-
-    const currentTotal = view.fifo.totalValuePln;
-    const depositVal = Math.max(0, Number(plannedDeposit) || 0);
-    const futureTotal = currentTotal + depositVal;
-
-    return REBALANCE_CATEGORIES.map((c) => {
-      const currentVal = currentByCat.get(c.key) ?? 0;
-      const currentPct = currentTotal > 0 ? (currentVal / currentTotal) * 100 : 0;
-      const targetPct = Math.max(0, Number(targetPctMap[c.key]) || 0);
-      const targetValueAfter = (futureTotal * targetPct) / 100;
-      const deltaPln = targetValueAfter - currentVal;
-      return {
-        ...c,
-        currentVal,
-        currentPct,
-        targetPct,
-        targetValueAfter,
-        deltaPln,
-      };
-    });
-  }, [view.fifo, plannedDeposit, targetPctMap]);
-
-  const targetSum = useMemo(
-    () => REBALANCE_CATEGORIES.reduce((s, c) => s + (Number(targetPctMap[c.key]) || 0), 0),
-    [targetPctMap]
   );
 
   async function saveAccount(id: string) {
@@ -151,31 +98,12 @@ export function SettingsClient({ workspace }: { workspace: LoadedUserWorkspace }
     }
   }
 
-  async function saveTargets() {
-    setStatusMsg(null);
-    const targets = REBALANCE_CATEGORIES.map((c) => ({
-      targetType: 'category' as const,
-      targetKey: c.key,
-      targetPct: Number(targetPctMap[c.key]) || 0,
-    })).filter((t) => t.targetPct > 0);
-
-    const res = await fetch('/api/settings/targets', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ targets }),
-    });
-    if (res.ok) {
-      setStatusMsg('Zapisano docelowe wagi alokacji.');
-      router.refresh();
-    }
-  }
-
   return (
     <div className="space-y-6">
       <div>
         <h1 className="text-2xl font-semibold text-white">Ustawienia i narzędzia</h1>
         <p className="text-xs text-slate-400">
-          Zarządzanie kontami, mapowaniem notowań (Yahoo/Stooq), rebalancingiem oraz estymacją PIT-38
+          Zarządzanie kontami, mapowaniem notowań (Yahoo/Stooq) oraz estymacją PIT-38
         </p>
       </div>
 
@@ -184,7 +112,6 @@ export function SettingsClient({ workspace }: { workspace: LoadedUserWorkspace }
         {[
           { id: 'accounts', label: 'Konta', icon: Landmark },
           { id: 'instruments', label: 'Instrumenty i notowania', icon: SlidersHorizontal },
-          { id: 'rebalance', label: 'Rebalancing', icon: Scale },
           { id: 'pit38', label: 'Szacunek PIT-38', icon: FileSpreadsheet },
         ].map((item) => {
           const Icon = item.icon;
@@ -384,93 +311,6 @@ export function SettingsClient({ workspace }: { workspace: LoadedUserWorkspace }
               })}
             </tbody>
           </table>
-        </div>
-      )}
-
-      {/* Rebalancing Tab */}
-      {tab === 'rebalance' && (
-        <div className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/70 p-5">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-            <div>
-              <label className="mb-1 block text-xs text-slate-300">
-                Planowana nowa wpłata do zainwestowania (PLN)
-              </label>
-              <input
-                type="number"
-                value={plannedDeposit}
-                onChange={(e) => setPlannedDeposit(e.target.value)}
-                className="w-48 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-semibold text-white"
-              />
-            </div>
-
-            <div className="flex items-center gap-3 text-xs">
-              <span
-                className={cn(
-                  'font-semibold',
-                  Math.abs(targetSum - 100) < 0.1 ? 'text-emerald-400' : 'text-amber-300'
-                )}
-              >
-                Suma wag docelowych: {targetSum.toFixed(1)}%
-              </span>
-              <button
-                type="button"
-                onClick={saveTargets}
-                className="rounded-xl bg-emerald-500 px-4 py-2 font-semibold text-slate-950 hover:bg-emerald-400"
-              >
-                Zapisz cele
-              </button>
-            </div>
-          </div>
-
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-800 text-[11px] uppercase text-slate-400">
-                <tr>
-                  <th className="py-2 pr-3">Kategoria</th>
-                  <th className="px-3 py-2 text-right">Obecnie PLN</th>
-                  <th className="px-3 py-2 text-right">Udział akt.</th>
-                  <th className="px-3 py-2 text-right">Cel %</th>
-                  <th className="px-3 py-2 text-right">Wartość docelowa</th>
-                  <th className="py-2 pl-3 text-right">Dokupić / Zredukować</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/70">
-                {rebalanceRows.map((r) => (
-                  <tr key={r.key}>
-                    <td className="py-2.5 pr-3 font-medium text-white">{r.label}</td>
-                    <td className="px-3 py-2.5 text-right tabular-nums text-slate-300">
-                      {formatCurrency(r.currentVal)}
-                    </td>
-                    <td className="px-3 py-2.5 text-right tabular-nums text-slate-300">
-                      {r.currentPct.toFixed(1)}%
-                    </td>
-                    <td className="px-3 py-2.5 text-right">
-                      <input
-                        type="number"
-                        step="0.5"
-                        value={targetPctMap[r.key] ?? '0'}
-                        onChange={(e) =>
-                          setTargetPctMap((p) => ({ ...p, [r.key]: e.target.value }))
-                        }
-                        className="w-20 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-right text-white tabular-nums"
-                      />
-                    </td>
-                    <td className="px-3 py-2.5 text-right tabular-nums text-slate-300">
-                      {formatCurrency(r.targetValueAfter)}
-                    </td>
-                    <td
-                      className={cn(
-                        'py-2.5 pl-3 text-right font-semibold tabular-nums',
-                        r.deltaPln >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                      )}
-                    >
-                      {r.deltaPln >= 0 ? `+${formatCurrency(r.deltaPln)}` : formatCurrency(r.deltaPln)}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
         </div>
       )}
 

@@ -10,6 +10,7 @@ const patchInstrumentSchema = z.object({
   quoteProvider: z.enum(['yahoo', 'stooq', 'xtb_snapshot', 'manual']).optional(),
   providerSymbol: z.string().trim().nullable().optional(),
   priceMultiplier: z.number().positive().optional(),
+  sector: z.string().trim().max(200).nullable().optional(),
   lastKnownPrice: z.number().nonnegative().nullable().optional(),
 });
 
@@ -42,6 +43,7 @@ export async function PATCH(
     if (d.quoteProvider !== undefined) updateFields.quote_provider = d.quoteProvider;
     if (d.providerSymbol !== undefined) updateFields.provider_symbol = d.providerSymbol;
     if (d.priceMultiplier !== undefined) updateFields.price_multiplier = d.priceMultiplier;
+    if (d.sector !== undefined) updateFields.sector = d.sector;
     if (d.lastKnownPrice !== undefined) {
       updateFields.last_known_price = d.lastKnownPrice;
       updateFields.last_known_price_at = d.lastKnownPrice !== null ? new Date().toISOString() : null;
@@ -57,7 +59,17 @@ export async function PATCH(
       return NextResponse.json({ error: error.message }, { status: 500 });
     }
 
-    await rebuildUserSnapshots(supabase, user.id);
+    const affectsValuation =
+      d.currency !== undefined ||
+      d.quoteProvider !== undefined ||
+      d.providerSymbol !== undefined ||
+      d.priceMultiplier !== undefined ||
+      d.lastKnownPrice !== undefined ||
+      d.category !== undefined;
+
+    if (affectsValuation) {
+      await rebuildUserSnapshots(supabase, user.id);
+    }
     return NextResponse.json({ ok: true });
   } catch (err) {
     return NextResponse.json(

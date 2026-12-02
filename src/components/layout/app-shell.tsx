@@ -12,6 +12,7 @@ import {
   Menu,
   Plus,
   RefreshCw,
+  Scale,
   Settings,
   TrendingUp,
   Upload,
@@ -22,6 +23,7 @@ import { cn } from '@/lib/utils';
 
 const NAV_ITEMS = [
   { href: '/', label: 'Pulpit', icon: LayoutDashboard },
+  { href: '/balance', label: 'Balans', icon: Scale },
   { href: '/positions', label: 'Pozycje', icon: TrendingUp },
   { href: '/transactions', label: 'Operacje', icon: ArrowLeftRight },
   { href: '/dividends', label: 'Dywidendy', icon: Coins },

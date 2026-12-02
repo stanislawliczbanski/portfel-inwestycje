@@ -40,9 +40,19 @@ import {
   formatPct,
 } from '@/lib/utils';
 
-type ChartMode = 'value' | 'twr';
-type Timeframe = '1M' | '3M' | 'YTD' | '1Y' | 'ALL';
+type ChartMode = 'return' | 'value';
+type ReturnMetric = 'simple' | 'twr';
+type Timeframe = '1M' | '6M' | 'YTD' | '1Y' | '2Y' | 'ALL';
 type AllocMode = 'category' | 'currency' | 'account' | 'top';
+
+const TIMEFRAMES: { id: Timeframe; label: string; title: string }[] = [
+  { id: '1M', label: '1M', title: 'Ostatni miesiąc' },
+  { id: '6M', label: '6M', title: 'Ostatnie 6 miesięcy' },
+  { id: 'YTD', label: 'YTD', title: 'Od początku roku' },
+  { id: '1Y', label: '1R', title: 'Ostatni rok' },
+  { id: '2Y', label: '2L', title: 'Ostatnie 2 lata' },
+  { id: 'ALL', label: 'ALL', title: 'Cała historia (All Time)' },
+];
 
 const PIE_COLORS = [
   '#10b981',
@@ -88,8 +98,9 @@ function getCutoffDate(timeframe: Timeframe, latestDate: string): string {
   if (timeframe === 'ALL') return '1900-01-01';
   const d = new Date(`${latestDate}T00:00:00Z`);
   if (timeframe === '1M') d.setUTCMonth(d.getUTCMonth() - 1);
-  else if (timeframe === '3M') d.setUTCMonth(d.getUTCMonth() - 3);
+  else if (timeframe === '6M') d.setUTCMonth(d.getUTCMonth() - 6);
   else if (timeframe === '1Y') d.setUTCFullYear(d.getUTCFullYear() - 1);
+  else if (timeframe === '2Y') d.setUTCFullYear(d.getUTCFullYear() - 2);
   else if (timeframe === 'YTD') return `${d.getUTCFullYear()}-01-01`;
   return d.toISOString().slice(0, 10);
 }
@@ -97,9 +108,16 @@ function getCutoffDate(timeframe: Timeframe, latestDate: string): string {
 export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace }) {
   const [scopeKey, setScopeKey] = useState<string>('ALL');
   const [currencyMode, setCurrencyMode] = useState<'PLN' | 'ACCOUNT'>('PLN');
-  const [chartMode, setChartMode] = useState<ChartMode>('value');
+  const [chartMode, setChartMode] = useState<ChartMode>('return');
+  const [returnMetric, setReturnMetric] = useState<ReturnMetric>('simple');
   const [timeframe, setTimeframe] = useState<Timeframe>('ALL');
   const [allocMode, setAllocMode] = useState<AllocMode>('category');
+  const [visibleBenchmarks, setVisibleBenchmarks] = useState({
+    sp500: true,
+    acwi: true,
+    wig20: true,
+    target8: true,
+  });
 
   const view = useMemo(() => buildDashboardView(workspace, scopeKey), [workspace, scopeKey]);
   const isNative = currencyMode === 'ACCOUNT' && view.nativeMetrics !== null;
@@ -184,7 +202,10 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
       return null;
     };
 
-    const baseTwr = filtered[0].twrIndex || 100;
+    const s0 = filtered[0];
+    const startMs = new Date(`${s0.snapshotDate}T00:00:00Z`).getTime();
+    const baseProfit = s0.totalValue - s0.netDeposits;
+    const baseTwr = s0.twrIndex || 100;
     const spBase = findBenchBase('^GSPC');
     const wigBase = findBenchBase('WIG20');
     const acwiBase = findBenchBase('ISAC.L');
@@ -194,11 +215,27 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
       const curWig = findBenchDisplayPrice('WIG20', s.snapshotDate);
       const curAcwi = findBenchDisplayPrice('ISAC.L', s.snapshotDate);
 
+      let portfolioSimplePct = 0;
+      if (timeframe === 'ALL') {
+        portfolioSimplePct =
+          s.netDeposits > 0 ? ((s.totalValue - s.netDeposits) / s.netDeposits) * 100 : 0;
+      } else {
+        const periodProfit = s.totalValue - s.netDeposits - baseProfit;
+        const capitalBase = s0.totalValue + Math.max(0, s.netDeposits - s0.netDeposits);
+        portfolioSimplePct = capitalBase > 0 ? (periodProfit / capitalBase) * 100 : 0;
+      }
+
+      const curMs = new Date(`${s.snapshotDate}T00:00:00Z`).getTime();
+      const days = Math.max(0, (curMs - startMs) / 86_400_000);
+      const target8Pct = (Math.pow(1.08, days / 365.25) - 1) * 100;
+
       return {
         date: s.snapshotDate,
         totalValue: Number(s.totalValue.toFixed(2)),
         netDeposits: Number(s.netDeposits.toFixed(2)),
+        portfolioSimplePct: Number(portfolioSimplePct.toFixed(2)),
         portfolioTwrPct: Number((((s.twrIndex / baseTwr) - 1) * 100).toFixed(2)),
+        target8Pct: Number(target8Pct.toFixed(2)),
         sp500Pct: spBase && curSp ? Number((((curSp / spBase) - 1) * 100).toFixed(2)) : null,
         wig20Pct: wigBase && curWig ? Number((((curWig / wigBase) - 1) * 100).toFixed(2)) : null,
         acwiPct: acwiBase && curAcwi ? Number((((curAcwi / acwiBase) - 1) * 100).toFixed(2)) : null,
@@ -520,10 +557,22 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
 
       {/* Charts Row */}
       <div className="grid gap-6 lg:grid-cols-3">
-        {/* Equity / TWR Chart */}
+        {/* Return / Equity Chart */}
         <div className="rounded-2xl border border-slate-800/80 bg-slate-900/70 p-5 lg:col-span-2">
-          <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex gap-2">
+          <div className="mb-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setChartMode('return')}
+                className={cn(
+                  'rounded-lg px-3 py-1.5 text-xs font-medium',
+                  chartMode === 'return'
+                    ? 'bg-slate-800 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                )}
+              >
+                Wynik % vs Benchmarki
+              </button>
               <button
                 type="button"
                 onClick={() => setChartMode('value')}
@@ -536,38 +585,92 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
               >
                 Wartość vs Wpłaty
               </button>
-              <button
-                type="button"
-                onClick={() => setChartMode('twr')}
-                className={cn(
-                  'rounded-lg px-3 py-1.5 text-xs font-medium',
-                  chartMode === 'twr'
-                    ? 'bg-slate-800 text-white'
-                    : 'text-slate-400 hover:text-slate-200'
-                )}
-              >
-                TWR vs Benchmarki
-              </button>
+
+              {chartMode === 'return' && (
+                <div className="flex rounded-lg border border-slate-800 bg-slate-950 p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setReturnMetric('simple')}
+                    className={cn(
+                      'rounded-md px-2 py-0.5 font-medium',
+                      returnMetric === 'simple'
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'text-slate-400 hover:text-slate-200'
+                    )}
+                  >
+                    Prosta stopa %
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setReturnMetric('twr')}
+                    className={cn(
+                      'rounded-md px-2 py-0.5 font-medium',
+                      returnMetric === 'twr'
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'text-slate-400 hover:text-slate-200'
+                    )}
+                  >
+                    TWR %
+                  </button>
+                </div>
+              )}
             </div>
 
-            <div className="flex gap-1">
-              {(['1M', '3M', 'YTD', '1Y', 'ALL'] as Timeframe[]).map((tf) => (
+            <div className="flex flex-wrap gap-1">
+              {TIMEFRAMES.map((tf) => (
                 <button
-                  key={tf}
+                  key={tf.id}
                   type="button"
-                  onClick={() => setTimeframe(tf)}
+                  title={tf.title}
+                  onClick={() => setTimeframe(tf.id)}
                   className={cn(
                     'rounded-lg px-2.5 py-1 text-[11px] font-medium',
-                    timeframe === tf
+                    timeframe === tf.id
                       ? 'bg-emerald-500/20 text-emerald-300'
                       : 'text-slate-400 hover:bg-slate-800'
                   )}
                 >
-                  {tf}
+                  {tf.label}
                 </button>
               ))}
             </div>
           </div>
+
+          {chartMode === 'return' && (
+            <div className="mb-3 flex flex-wrap items-center gap-1.5 text-[11px]">
+              {(
+                [
+                  { key: 'sp500', label: `S&P 500 (${displayCurrency})`, color: '#3b82f6' },
+                  { key: 'acwi', label: `MSCI ACWI (${displayCurrency})`, color: '#a855f7' },
+                  { key: 'wig20', label: `WIG20 (${displayCurrency})`, color: '#f59e0b' },
+                  { key: 'target8', label: 'Cel 8% rocznie', color: '#38bdf8' },
+                ] as const
+              ).map((b) => {
+                const active = visibleBenchmarks[b.key];
+                return (
+                  <button
+                    key={b.key}
+                    type="button"
+                    onClick={() =>
+                      setVisibleBenchmarks((prev) => ({ ...prev, [b.key]: !prev[b.key] }))
+                    }
+                    className={cn(
+                      'flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-medium transition',
+                      active
+                        ? 'border-slate-700 bg-slate-800/80 text-slate-200'
+                        : 'border-slate-800/70 bg-slate-950/50 text-slate-500 opacity-55 hover:opacity-80'
+                    )}
+                  >
+                    <span
+                      className="h-2 w-2 rounded-full"
+                      style={{ backgroundColor: b.color }}
+                    />
+                    <span>{b.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           <div className="h-72 w-full">
             {chartSeries.length === 0 ? (
@@ -647,10 +750,12 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
                     }}
                     formatter={(val, name) => {
                       const labels: Record<string, string> = {
+                        portfolioSimplePct: `Twój portfel (prosta stopa ${displayCurrency})`,
                         portfolioTwrPct: `Twój portfel (TWR ${displayCurrency})`,
                         sp500Pct: `S&P 500 (${displayCurrency})`,
                         wig20Pct: `WIG20 (${displayCurrency})`,
                         acwiPct: `MSCI ACWI (${displayCurrency})`,
+                        target8Pct: 'Cel 8% rocznie',
                       };
                       return [`${Number(val).toFixed(2)}%`, labels[String(name)] ?? String(name)];
                     }}
@@ -658,45 +763,63 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
                   <Legend
                     formatter={(v) => {
                       const labels: Record<string, string> = {
-                        portfolioTwrPct: `Portfel (TWR ${displayCurrency})`,
+                        portfolioSimplePct: `Portfel (${displayCurrency})`,
+                        portfolioTwrPct: `Portfel TWR (${displayCurrency})`,
                         sp500Pct: `S&P 500 (${displayCurrency})`,
                         wig20Pct: `WIG20 (${displayCurrency})`,
                         acwiPct: `MSCI ACWI (${displayCurrency})`,
+                        target8Pct: 'Cel 8% rocznie',
                       };
                       return labels[v] ?? v;
                     }}
                   />
                   <Line
                     type="monotone"
-                    dataKey="portfolioTwrPct"
+                    dataKey={returnMetric === 'simple' ? 'portfolioSimplePct' : 'portfolioTwrPct'}
                     stroke="#10b981"
                     strokeWidth={2.5}
                     dot={false}
                   />
-                  <Line
-                    type="monotone"
-                    dataKey="sp500Pct"
-                    stroke="#3b82f6"
-                    strokeWidth={1.5}
-                    dot={false}
-                    connectNulls
-                  />
-                  <Line
-                    type="monotone"
-                    dataKey="wig20Pct"
-                    stroke="#f59e0b"
-                    strokeWidth={1.5}
-                    dot={false}
-                    connectNulls
-                  />
-                  <Line
-                    type="monotone"
-                    dataKey="acwiPct"
-                    stroke="#a855f7"
-                    strokeWidth={1.5}
-                    dot={false}
-                    connectNulls
-                  />
+                  {visibleBenchmarks.sp500 && (
+                    <Line
+                      type="monotone"
+                      dataKey="sp500Pct"
+                      stroke="#3b82f6"
+                      strokeWidth={1.5}
+                      dot={false}
+                      connectNulls
+                    />
+                  )}
+                  {visibleBenchmarks.wig20 && (
+                    <Line
+                      type="monotone"
+                      dataKey="wig20Pct"
+                      stroke="#f59e0b"
+                      strokeWidth={1.5}
+                      dot={false}
+                      connectNulls
+                    />
+                  )}
+                  {visibleBenchmarks.acwi && (
+                    <Line
+                      type="monotone"
+                      dataKey="acwiPct"
+                      stroke="#a855f7"
+                      strokeWidth={1.5}
+                      dot={false}
+                      connectNulls
+                    />
+                  )}
+                  {visibleBenchmarks.target8 && (
+                    <Line
+                      type="monotone"
+                      dataKey="target8Pct"
+                      stroke="#38bdf8"
+                      strokeWidth={1.5}
+                      strokeDasharray="5 4"
+                      dot={false}
+                    />
+                  )}
                 </LineChart>
               </ResponsiveContainer>
             )}
@@ -705,8 +828,13 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
 
         {/* Allocation Donut */}
         <div className="rounded-2xl border border-slate-800/80 bg-slate-900/70 p-5">
-          <div className="mb-3 flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-white">Struktura portfela</h2>
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-white">Struktura portfela</h2>
+              <Link href="/balance" className="text-[11px] font-medium text-emerald-400 hover:underline">
+                Balans i cele →
+              </Link>
+            </div>
             <select
               value={allocMode}
               onChange={(e) => setAllocMode(e.target.value as AllocMode)}

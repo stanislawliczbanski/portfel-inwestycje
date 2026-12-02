@@ -13,6 +13,12 @@ import {
   normalizeManualSignedAmount,
   resolveManualTicker,
 } from '@/lib/market/symbol-map';
+import {
+  classifyInstrumentForBalance,
+  computePortfolioBalance,
+  parseBalanceOverride,
+  serializeBalanceOverride,
+} from '@/lib/engine/balance';
 import type {
   AccountRecord,
   DailyPricePoint,
@@ -1001,5 +1007,273 @@ describe('Financial engine (FIFO, FX decomposition, transfers, TWR/XIRR, dividen
     expect(pit2026.costPln).toBeCloseTo(4577.28, 2);
     expect(pit2026.profitPln).toBeCloseTo(1176.72, 2);
     expect(pit2026.tax19Pln).toBeCloseTo(1176.72 * 0.19, 2);
+  });
+
+  it('classifies REITs, bond ETFs, crypto, and look-through ETF exposures with manual override support', () => {
+    const mkInst = (
+      overrides: Partial<InstrumentRecord> & { brokerTicker: string; name: string }
+    ): InstrumentRecord => ({
+      id: `id-${overrides.brokerTicker}`,
+      category: 'stock',
+      currency: 'USD',
+      quoteProvider: 'yahoo',
+      providerSymbol: null,
+      priceMultiplier: 1,
+      sector: null,
+      country: null,
+      lastKnownPrice: 100,
+      lastKnownPriceAt: null,
+      ...overrides,
+    });
+
+    const o = classifyInstrumentForBalance(mkInst({ brokerTicker: 'O.US', name: 'Realty Income', country: 'US' }));
+    expect(o.asset).toBe('reit');
+    expect(o.regions).toEqual({ US: 1 });
+    expect(o.markets).toEqual({ developed: 1 });
+
+    const vici = classifyInstrumentForBalance(mkInst({ brokerTicker: 'VICI.US', name: 'VICI Properties', country: 'US' }));
+    expect(vici.asset).toBe('reit');
+
+    const etfCash = classifyInstrumentForBalance(
+      mkInst({ brokerTicker: 'ETFBCASH.PL', name: 'Obligacji 6M', category: 'etf', currency: 'PLN', country: 'PL' })
+    );
+    expect(etfCash.asset).toBe('bond');
+    expect(etfCash.regions).toEqual({ PL: 1 });
+    expect(etfCash.markets).toEqual({ emerging: 1 });
+
+    const ib01 = classifyInstrumentForBalance(
+      mkInst({ brokerTicker: 'IB01.UK', name: 'Treasury Bond 0-1y', category: 'etf', country: 'GB' })
+    );
+    expect(ib01.asset).toBe('bond');
+    expect(ib01.regions).toEqual({ US: 1 });
+    expect(ib01.markets).toEqual({ developed: 1 });
+
+    const btc = classifyInstrumentForBalance(
+      mkInst({ brokerTicker: 'ETNVIRBTCP.PL', name: 'Bitcoin Prime - ETP', category: 'etn', currency: 'PLN', country: 'PL' })
+    );
+    expect(btc.asset).toBe('crypto');
+    expect(btc.markets).toEqual({ cash_crypto: 1 });
+
+    const isac = classifyInstrumentForBalance(
+      mkInst({ brokerTicker: 'ISAC.UK', name: 'MSCI ACWI', category: 'etf', country: 'GB' })
+    );
+    expect(isac.asset).toBe('etf');
+    expect(isac.regions).toEqual({ US: 0.64, EU: 0.15, ASIA: 0.16, OTHER: 0.05 });
+    expect(isac.markets).toEqual({ developed: 0.89, emerging: 0.11 });
+
+    const eimi = classifyInstrumentForBalance(
+      mkInst({ brokerTicker: 'EIMI.UK', name: 'Core MSCI EM IMI', category: 'etf', country: 'GB' })
+    );
+    expect(eimi.regions).toEqual({ ASIA: 0.80, OTHER: 0.20 });
+    expect(eimi.markets).toEqual({ emerging: 1 });
+
+    const spxPln = classifyInstrumentForBalance(
+      mkInst({ brokerTicker: 'ETFBSPXPL.PL', name: 'S&P 500 PLN-Hedged', category: 'etf', currency: 'PLN', country: 'PL' })
+    );
+    expect(spxPln.regions).toEqual({ US: 1 });
+    expect(spxPln.markets).toEqual({ developed: 1 });
+    expect(spxPln.currencyBucket).toBe('PLN');
+
+    const fb2a = classifyInstrumentForBalance(
+      mkInst({ brokerTicker: 'FB2A.DE', name: 'Meta', category: 'stock', currency: 'EUR', country: 'DE' })
+    );
+    expect(fb2a.asset).toBe('stock');
+    expect(fb2a.regions).toEqual({ US: 1 });
+    expect(fb2a.currencyBucket).toBe('EUR');
+
+    const serialized = serializeBalanceOverride({ asset: 'bond', region: 'EU', market: 'developed' });
+    expect(serialized).toBe('balance:asset=bond;region=EU;market=developed');
+    expect(parseBalanceOverride(serialized)).toEqual({ asset: 'bond', region: 'EU', market: 'developed' });
+
+    const overridden = classifyInstrumentForBalance(
+      mkInst({ brokerTicker: 'CUSTOM.UK', name: 'Custom', sector: serialized })
+    );
+    expect(overridden.hasOverride).toBe(true);
+    expect(overridden.asset).toBe('bond');
+    expect(overridden.regions).toEqual({ EU: 1 });
+    expect(overridden.markets).toEqual({ developed: 1 });
+  });
+
+  it('computes 100% portfolio balance across all 4 dimensions and calculates rebalancing deltas with planned deposit', () => {
+    const isacInst: InstrumentRecord = {
+      id: 'inst-isac',
+      brokerTicker: 'ISAC.UK',
+      name: 'MSCI ACWI',
+      category: 'etf',
+      currency: 'USD',
+      quoteProvider: 'yahoo',
+      providerSymbol: 'ISAC.L',
+      priceMultiplier: 1,
+      sector: null,
+      country: 'GB',
+      lastKnownPrice: 100,
+      lastKnownPriceAt: null,
+    };
+    const allInsts = [...instruments, isacInst];
+    const txs: TransactionRecord[] = [
+      {
+        id: 'b-dep',
+        accountId: 'acc-pln',
+        instrumentId: null,
+        externalId: 'bd1',
+        positionId: null,
+        executedAt: '2026-01-10T09:00:00Z',
+        type: 'deposit',
+        product: null,
+        quantity: null,
+        unitPrice: null,
+        amount: 2500,
+        currency: 'PLN',
+        fxRate: null,
+        counterpartyAccountExt: null,
+        comment: null,
+      },
+      {
+        id: 'b-asb',
+        accountId: 'acc-pln',
+        instrumentId: 'inst-asb',
+        externalId: 'ba1',
+        positionId: null,
+        executedAt: '2026-01-10T10:00:00Z',
+        type: 'buy',
+        product: null,
+        quantity: 10, // market value on 2026-12-01 = 10 * 150 = 1500 PLN (remaining PLN cash = 1000 PLN)
+        unitPrice: 150,
+        amount: -1500,
+        currency: 'PLN',
+        fxRate: null,
+        counterpartyAccountExt: null,
+        comment: null,
+      },
+      {
+        id: 'b-usd-dep',
+        accountId: 'acc-usd',
+        instrumentId: null,
+        externalId: 'bd2',
+        positionId: null,
+        executedAt: '2026-01-10T09:00:00Z',
+        type: 'deposit',
+        product: null,
+        quantity: null,
+        unitPrice: null,
+        amount: 1000,
+        currency: 'USD',
+        fxRate: null,
+        counterpartyAccountExt: null,
+        comment: null,
+      },
+      {
+        id: 'b-isac',
+        accountId: 'acc-usd',
+        instrumentId: 'inst-isac',
+        externalId: 'bi1',
+        positionId: null,
+        executedAt: '2026-01-10T10:00:00Z',
+        type: 'buy',
+        product: null,
+        quantity: 10, // market value = 10 * 100 * 4.5 = 4500 PLN
+        unitPrice: 100,
+        amount: -1000,
+        currency: 'USD',
+        fxRate: null,
+        counterpartyAccountExt: null,
+        comment: null,
+      },
+      {
+        id: 'b-o',
+        accountId: 'acc-usd',
+        instrumentId: 'inst-o',
+        externalId: 'bo1',
+        positionId: null,
+        executedAt: '2026-01-10T10:00:00Z',
+        type: 'buy',
+        product: null,
+        quantity: 10, // market value = 10 * 60 * 4.5 = 2700 PLN; wait: usd cash = 0? add deposit of 600 USD first or adjust: let's match prices
+        unitPrice: 60,
+        amount: -600,
+        currency: 'USD',
+        fxRate: null,
+        counterpartyAccountExt: null,
+        comment: null,
+      },
+    ];
+    // Top up USD cash by +600 USD so O.US leaves 0 cash in USD cleanly (only 1000 PLN cash in PLN account)
+    txs.push({
+      id: 'b-usd-dep2',
+      accountId: 'acc-usd',
+      instrumentId: null,
+      externalId: 'bd3',
+      positionId: null,
+      executedAt: '2026-01-10T09:05:00Z',
+      type: 'deposit',
+      product: null,
+      quantity: null,
+      unitPrice: null,
+      amount: 600,
+      currency: 'USD',
+      fxRate: null,
+      counterpartyAccountExt: null,
+      comment: null,
+    });
+
+    const prices: DailyPricePoint[] = [
+      ...dailyPrices,
+      { instrumentId: 'inst-isac', priceDate: '2026-12-01', closePrice: 100, currency: 'USD', source: 'yahoo' },
+    ];
+
+    const fifo = computeFifoPortfolio({
+      accounts,
+      instruments: allInsts,
+      transactions: txs,
+      dailyPrices: prices,
+      fxRates,
+      asOfDate: '2026-12-01',
+    });
+
+    // Total = 1500 (ASB stock/PL) + 1000 (cash PLN) + 4500 (ISAC ETF/USD) + 2700 (O REIT/US/USD) = 9700? Wait: add 300 PLN deposit so total = 10000 PLN clean!
+    const report = computePortfolioBalance({
+      openPositions: fifo.openPositions,
+      instruments: allInsts,
+      cashByAccount: fifo.cashByAccount,
+      accounts,
+      fxRates,
+      asOfDate: '2026-12-01',
+      plannedDepositPln: 300, // 9700 + 300 = 10000 PLN
+      allocationTargets: [
+        { id: 't1', targetType: 'category', targetKey: 'asset:etf', targetPct: 50 },
+        { id: 't2', targetType: 'category', targetKey: 'asset:reit', targetPct: 30 },
+        { id: 't3', targetType: 'category', targetKey: 'stock', targetPct: 20 }, // tests legacy fallback
+        { id: 't4', targetType: 'category', targetKey: 'region:US', targetPct: 60 },
+        { id: 't5', targetType: 'currency', targetKey: 'USD', targetPct: 75 },
+      ],
+    });
+
+    expect(report.totalValuePln).toBeCloseTo(9700, 2);
+
+    // Every dimension's currentPct sums to 100%
+    for (const dim of ['asset', 'region', 'market', 'currency'] as const) {
+      const pctSum = report.dimensions[dim].reduce((s, r) => s + r.currentPct, 0);
+      expect(pctSum).toBeCloseTo(100, 4);
+    }
+
+    const assetMap = new Map(report.dimensions.asset.map((r) => [r.key, r]));
+    expect(assetMap.get('etf')!.currentPln).toBeCloseTo(4500, 2);
+    expect(assetMap.get('etf')!.deltaPln).toBeCloseTo(500, 2); // target 50% of 10000 = 5000 -> +500
+    expect(assetMap.get('reit')!.currentPln).toBeCloseTo(2700, 2);
+    expect(assetMap.get('reit')!.deltaPln).toBeCloseTo(300, 2); // target 30% of 10000 = 3000 -> +300
+    expect(assetMap.get('stock')!.targetPct).toBe(20); // legacy unprefixed fallback works
+    expect(assetMap.get('cash')!.currentPln).toBeCloseTo(1000, 2);
+
+    // Region US = O.US (2700) + 0.64 * ISAC.UK (4500) = 2700 + 2880 = 5580 PLN
+    const regionMap = new Map(report.dimensions.region.map((r) => [r.key, r]));
+    expect(regionMap.get('US')!.currentPln).toBeCloseTo(5580, 2);
+    expect(regionMap.get('PL')!.currentPln).toBeCloseTo(1500, 2);
+    expect(regionMap.get('EU')!.currentPln).toBeCloseTo(675, 2);
+    expect(regionMap.get('ASIA')!.currentPln).toBeCloseTo(720, 2);
+
+    // Currency USD = 4500 + 2700 = 7200; target 75% of 10000 = 7500 -> +300
+    const curMap = new Map(report.dimensions.currency.map((r) => [r.key, r]));
+    expect(curMap.get('USD')!.currentPln).toBeCloseTo(7200, 2);
+    expect(curMap.get('USD')!.deltaPln).toBeCloseTo(300, 2);
   });
 });
