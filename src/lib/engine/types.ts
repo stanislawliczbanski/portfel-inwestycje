@@ -115,6 +115,8 @@ export interface OpenPositionSummary {
   currentFxToPln: number;
   marketValueInst: number;
   marketValuePln: number;
+  unrealizedPnlInst: number;
+  unrealizedPnlInstPct: number;
   unrealizedPnlPln: number;
   unrealizedPnlPct: number;
   marketPnlPln: number;

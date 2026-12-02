@@ -146,11 +146,17 @@ export function computePolishPit38(params: {
       continue;
     }
 
-    // Foreign dividends (non-PLN) require reporting 19% minus WHT paid (up to 15%) in PIT-38/36
-    if (tx.type === 'dividend' && acc.currency !== 'PLN') {
+    // Foreign dividends (non-PLN / foreign issuers) require reporting 19% minus WHT paid in PIT-38/36
+    const isForeignDiv =
+      tx.type === 'dividend_foreign_pl' ||
+      acc.currency !== 'PLN' ||
+      (inst !== undefined && inst.country !== null && inst.country !== 'PL') ||
+      /\b(USD|EUR|GBP|NOK|CHF)\b/i.test(tx.comment ?? '');
+
+    if ((tx.type === 'dividend' || tx.type === 'dividend_foreign_pl') && isForeignDiv) {
       const row = getOrCreateYear(year);
       row.foreignDividendsGrossPln += tx.amount * nbpD1.rateToPln;
-    } else if (tx.type === 'withholding_tax' && acc.currency !== 'PLN') {
+    } else if (tx.type === 'withholding_tax' && isForeignDiv) {
       const row = getOrCreateYear(year);
       row.foreignDividendsTaxPaidPln += Math.abs(tx.amount) * nbpD1.rateToPln;
     }

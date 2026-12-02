@@ -390,18 +390,30 @@ export function computeFifoPortfolio(params: {
 
     const marketValueInst = totalQty * currentPriceInst;
     const marketValuePln = marketValueInst * currentFxToPln;
+    const unrealizedPnlInst = marketValueInst - totalCostInst;
+    const unrealizedPnlInstPct = totalCostInst > 0 ? (unrealizedPnlInst / totalCostInst) * 100 : 0;
     const unrealizedPnlPln = marketValuePln - totalCostPln;
     const unrealizedPnlPct = totalCostPln > 0 ? (unrealizedPnlPln / totalCostPln) * 100 : 0;
 
     let marketPnlPln = 0;
     let fxPnlPln = 0;
-    for (const lot of activeLots) {
-      if (lot.unitCostInst <= 0) {
-        marketPnlPln += lot.remainingQty * currentPriceInst * currentFxToPln;
-      } else {
-        const fxAtBuy = lot.unitCostPln / lot.unitCostInst;
-        marketPnlPln += (currentPriceInst - lot.unitCostInst) * lot.remainingQty * fxAtBuy;
-        fxPnlPln += currentPriceInst * lot.remainingQty * (currentFxToPln - fxAtBuy);
+    if (inst.currency === 'PLN') {
+      // PLN-denominated instruments have no FX exposure; avoid 1-grosz fractional rounding noise
+      marketPnlPln = unrealizedPnlPln;
+      fxPnlPln = 0;
+    } else {
+      for (const lot of activeLots) {
+        if (lot.unitCostInst <= 0) {
+          marketPnlPln += lot.remainingQty * currentPriceInst * currentFxToPln;
+        } else {
+          const isSameCurrencyAccount = acc.currency === inst.currency;
+          const lotCostInst = isSameCurrencyAccount ? lot.unitCostAccount : lot.unitCostInst;
+          const fxAtBuy = isSameCurrencyAccount
+            ? lot.accountToPlnAtBuy
+            : lot.unitCostPln / lot.unitCostInst;
+          marketPnlPln += (currentPriceInst - lotCostInst) * lot.remainingQty * fxAtBuy;
+          fxPnlPln += currentPriceInst * lot.remainingQty * (currentFxToPln - fxAtBuy);
+        }
       }
     }
 
@@ -428,6 +440,8 @@ export function computeFifoPortfolio(params: {
       currentFxToPln,
       marketValueInst,
       marketValuePln,
+      unrealizedPnlInst,
+      unrealizedPnlInstPct,
       unrealizedPnlPln,
       unrealizedPnlPct,
       marketPnlPln,

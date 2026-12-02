@@ -7,6 +7,7 @@ import {
 } from '@/lib/engine/returns';
 import { computeDividendsReport } from '@/lib/engine/dividends';
 import { computePolishPit38 } from '@/lib/engine/tax-pl';
+import { fetchAllPages } from '@/lib/supabase/paginate';
 import type {
   AccountRecord,
   DailyPricePoint,
@@ -432,5 +433,194 @@ describe('Financial engine (FIFO, FX decomposition, transfers, TWR/XIRR, dividen
     expect(y2026.tax19Pln).toBeCloseTo(9.88, 4);
     // Foreign dividend remaining 4% = 19% - 15% of 42 PLN = 1.68 PLN
     expect(y2026.foreignDividendsRemainingTaxPln).toBeCloseTo(1.68, 4);
+  });
+
+  it('prevents phantom TWR spikes when a large deposit follows a tiny balance', () => {
+    const twr = calculateTwrSeries([
+      { date: '2026-01-14', totalValuePln: 2.5, externalFlowPln: 0 },
+      { date: '2026-01-15', totalValuePln: 503.42, externalFlowPln: 500 },
+    ]);
+    // (503.42 - 2.5 - 500) / (2.5 + 500) = 0.92 / 502.5 = +0.183% (NOT +36.66%!)
+    expect(twr[1].twrPct).toBeCloseTo((0.92 / 502.5) * 100, 3);
+  });
+
+  it('keeps fxPnlPln at exact zero for PLN assets with 1-grosz fractional rounding and exposes native P&L for USD assets', () => {
+    const txs: TransactionRecord[] = [
+      {
+        id: 'pln-buy',
+        accountId: 'acc-pln',
+        instrumentId: 'inst-asb',
+        externalId: 'pb1',
+        positionId: 'p10',
+        executedAt: '2026-01-10T10:00:00Z',
+        type: 'buy',
+        product: null,
+        quantity: 0.3333,
+        unitPrice: 100,
+        amount: -33.34, // 1 grosz rounding up in XTB
+        currency: 'PLN',
+        fxRate: null,
+        counterpartyAccountExt: null,
+        comment: null,
+      },
+      {
+        id: 'usd-buy',
+        accountId: 'acc-usd',
+        instrumentId: 'inst-o',
+        externalId: 'ub1',
+        positionId: 'p11',
+        executedAt: '2026-01-10T10:00:00Z',
+        type: 'buy',
+        product: null,
+        quantity: 1,
+        unitPrice: 70,
+        amount: -70,
+        currency: 'USD',
+        fxRate: null,
+        counterpartyAccountExt: null,
+        comment: null,
+      },
+    ];
+
+    const res = computeFifoPortfolio({
+      accounts,
+      instruments,
+      transactions: txs,
+      dailyPrices,
+      fxRates,
+      asOfDate: '2026-12-01',
+    });
+
+    const plnPos = res.openPositions.find((p) => p.brokerTicker === 'ASB.PL')!;
+    expect(plnPos.fxPnlPln).toBe(0);
+    expect(plnPos.marketPnlPln).toBeCloseTo(plnPos.unrealizedPnlPln, 6);
+
+    const usdPos = res.openPositions.find((p) => p.brokerTicker === 'O.US')!;
+    // Bought @ 70 USD (fx 4.0 = 280 PLN), current 60 USD (fx 4.5 = 270 PLN)
+    expect(usdPos.unrealizedPnlInst).toBeCloseTo(-10, 4);
+    expect(usdPos.unrealizedPnlInstPct).toBeCloseTo((-10 / 70) * 100, 4);
+    expect(usdPos.marketPnlPln + usdPos.fxPnlPln).toBeCloseTo(usdPos.unrealizedPnlPln, 6);
+  });
+
+  it('captures foreign dividends paid onto standard PLN accounts in PIT-38 while ignoring domestic PL dividends and IKE', () => {
+    const instMeta: InstrumentRecord[] = [
+      ...instruments,
+      {
+        id: 'inst-fb2a',
+        brokerTicker: 'FB2A.DE',
+        name: 'Meta',
+        category: 'stock',
+        currency: 'EUR',
+        quoteProvider: 'yahoo',
+        providerSymbol: 'FB2A.DE',
+        priceMultiplier: 1,
+        sector: null,
+        country: 'DE',
+        lastKnownPrice: 500,
+        lastKnownPriceAt: null,
+      },
+      {
+        id: 'inst-lpp',
+        brokerTicker: 'LPP.PL',
+        name: 'LPP',
+        category: 'stock',
+        currency: 'PLN',
+        quoteProvider: 'yahoo',
+        providerSymbol: 'LPP.WA',
+        priceMultiplier: 1,
+        sector: null,
+        country: 'PL',
+        lastKnownPrice: 20000,
+        lastKnownPriceAt: null,
+      },
+    ];
+
+    const txs: TransactionRecord[] = [
+      {
+        id: 'div-fb2a',
+        accountId: 'acc-pln',
+        instrumentId: 'inst-fb2a',
+        externalId: 'df1',
+        positionId: null,
+        executedAt: '2026-06-15T10:00:00Z',
+        type: 'dividend',
+        product: null,
+        quantity: null,
+        unitPrice: null,
+        amount: 100,
+        currency: 'PLN',
+        fxRate: null,
+        counterpartyAccountExt: null,
+        comment: 'FB2A.DE USD 0.5250/ SHR',
+      },
+      {
+        id: 'wht-fb2a',
+        accountId: 'acc-pln',
+        instrumentId: 'inst-fb2a',
+        externalId: 'wf1',
+        positionId: null,
+        executedAt: '2026-06-15T10:00:00Z',
+        type: 'withholding_tax',
+        product: null,
+        quantity: null,
+        unitPrice: null,
+        amount: -15,
+        currency: 'PLN',
+        fxRate: null,
+        counterpartyAccountExt: null,
+        comment: 'FB2A.DE USD WHT 15%',
+      },
+      {
+        id: 'div-lpp',
+        accountId: 'acc-pln',
+        instrumentId: 'inst-lpp',
+        externalId: 'dl1',
+        positionId: null,
+        executedAt: '2026-06-15T10:00:00Z',
+        type: 'dividend',
+        product: null,
+        quantity: null,
+        unitPrice: null,
+        amount: 100,
+        currency: 'PLN',
+        fxRate: null,
+        counterpartyAccountExt: null,
+        comment: 'LPP.PL PLN 330.0000/ SHR',
+      },
+      {
+        id: 'wht-lpp',
+        accountId: 'acc-pln',
+        instrumentId: 'inst-lpp',
+        externalId: 'wl1',
+        positionId: null,
+        executedAt: '2026-06-15T10:00:00Z',
+        type: 'withholding_tax',
+        product: null,
+        quantity: null,
+        unitPrice: null,
+        amount: -19,
+        currency: 'PLN',
+        fxRate: null,
+        counterpartyAccountExt: null,
+        comment: 'LPP.PL PLN WHT 19%',
+      },
+    ];
+
+    const pit = computePolishPit38({ accounts, instruments: instMeta, transactions: txs, fxRates });
+    expect(pit).toHaveLength(1);
+    expect(pit[0].foreignDividendsGrossPln).toBeCloseTo(100, 4);
+    expect(pit[0].foreignDividendsTaxPaidPln).toBeCloseTo(15, 4);
+    expect(pit[0].foreignDividendsRemainingTaxPln).toBeCloseTo(4, 4);
+  });
+
+  it('paginates through all PostgREST pages beyond 1,000 rows without truncation', async () => {
+    const dataset = Array.from({ length: 2350 }, (_, idx) => idx + 1);
+    const fetched = await fetchAllPages(async (from, to) => ({
+      data: dataset.slice(from, to + 1),
+      error: null,
+    }));
+    expect(fetched).toHaveLength(2350);
+    expect(fetched[0]).toBe(1);
+    expect(fetched[2349]).toBe(2350);
   });
 });

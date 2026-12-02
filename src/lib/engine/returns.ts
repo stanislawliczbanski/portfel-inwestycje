@@ -155,10 +155,12 @@ export function calculateTwrSeries(
 
   for (let i = 0; i < dailyPoints.length; i++) {
     const pt = dailyPoints[i];
-    if (i > 0 && prevValue > 1) {
-      // Dietz/end-of-day cash flow adjustment
-      const subReturn = (pt.totalValuePln - pt.externalFlowPln) / prevValue - 1;
-      if (Number.isFinite(subReturn) && subReturn > -0.99 && subReturn < 5) {
+    const cf = pt.externalFlowPln;
+    // Standard Dietz/start-of-day inflow, end-of-day outflow denominator prevents small-balance deposit distortion
+    const denom = cf >= 0 ? prevValue + cf : prevValue;
+    if (denom > 1) {
+      const subReturn = (pt.totalValuePln - prevValue - cf) / denom;
+      if (Number.isFinite(subReturn) && subReturn > -0.99 && subReturn < 2) {
         twrIndex = twrIndex * (1 + subReturn);
       }
     }

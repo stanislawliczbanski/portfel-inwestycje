@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { rebuildUserSnapshots, syncUserMarketData } from '@/lib/market/sync';
 import { parseXtbUpload } from '@/lib/parsers/xtb';
+import { fetchAllPages } from '@/lib/supabase/paginate';
 import { createSupabaseServerClient } from '@/lib/supabase/server';
 
 export const maxDuration = 300;
@@ -144,12 +145,16 @@ export async function POST(request: Request) {
         (userInstruments ?? []).map((i) => [String(i.broker_ticker).toUpperCase(), String(i.id)])
       );
 
-      const { data: existingTxRows } = await supabase
-        .from('transactions')
-        .select('external_id')
-        .eq('account_id', accountId);
+      const existingTxRows = await fetchAllPages((from, to) =>
+        supabase
+          .from('transactions')
+          .select('external_id')
+          .eq('account_id', accountId)
+          .order('id')
+          .range(from, to)
+      );
 
-      const existingIds = new Set((existingTxRows ?? []).map((r) => String(r.external_id)));
+      const existingIds = new Set(existingTxRows.map((r) => String(r.external_id)));
       const newTxs = wb.transactions.filter((tx) => !existingIds.has(tx.externalId));
       rowsSkipped += wb.transactions.length - newTxs.length;
 

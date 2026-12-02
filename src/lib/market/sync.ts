@@ -8,6 +8,7 @@ import {
   mapDbInstrument,
   mapDbTransaction,
 } from '@/lib/data/mappers';
+import { fetchAllPages } from '@/lib/supabase/paginate';
 import { fetchNbpTabelaARates } from './nbp';
 import { BENCHMARKS, fetchInstrumentDailyQuotes } from './quotes';
 
@@ -29,25 +30,47 @@ export async function rebuildUserSnapshots(
   supabase: SupabaseClient,
   userId: string
 ): Promise<number> {
-  const [accRes, instRes, txRes, priceRes, fxRes] = await Promise.all([
-    supabase.from('accounts').select('*').eq('user_id', userId),
-    supabase.from('instruments').select('*').eq('user_id', userId),
-    supabase.from('transactions').select('*').eq('user_id', userId).order('executed_at'),
-    supabase.from('daily_prices').select('*').eq('user_id', userId).order('price_date'),
-    supabase.from('fx_rates').select('*').eq('user_id', userId).order('rate_date'),
+  const [accRows, instRows, txRows, priceRows, fxRows] = await Promise.all([
+    fetchAllPages((from, to) =>
+      supabase.from('accounts').select('*').eq('user_id', userId).order('id').range(from, to)
+    ),
+    fetchAllPages((from, to) =>
+      supabase.from('instruments').select('*').eq('user_id', userId).order('id').range(from, to)
+    ),
+    fetchAllPages((from, to) =>
+      supabase
+        .from('transactions')
+        .select('*')
+        .eq('user_id', userId)
+        .order('executed_at')
+        .order('id')
+        .range(from, to)
+    ),
+    fetchAllPages((from, to) =>
+      supabase
+        .from('daily_prices')
+        .select('*')
+        .eq('user_id', userId)
+        .order('price_date')
+        .order('id')
+        .range(from, to)
+    ),
+    fetchAllPages((from, to) =>
+      supabase
+        .from('fx_rates')
+        .select('*')
+        .eq('user_id', userId)
+        .order('rate_date')
+        .order('id')
+        .range(from, to)
+    ),
   ]);
 
-  if (accRes.error) throw accRes.error;
-  if (instRes.error) throw instRes.error;
-  if (txRes.error) throw txRes.error;
-  if (priceRes.error) throw priceRes.error;
-  if (fxRes.error) throw fxRes.error;
-
-  const accounts = (accRes.data ?? []).map(mapDbAccount);
-  const instruments = (instRes.data ?? []).map(mapDbInstrument);
-  const transactions = (txRes.data ?? []).map(mapDbTransaction);
-  const dailyPrices = (priceRes.data ?? []).map(mapDbDailyPrice);
-  const fxRates = (fxRes.data ?? []).map(mapDbFxRate);
+  const accounts = accRows.map(mapDbAccount);
+  const instruments = instRows.map(mapDbInstrument);
+  const transactions = txRows.map(mapDbTransaction);
+  const dailyPrices = priceRows.map(mapDbDailyPrice);
+  const fxRates = fxRows.map(mapDbFxRate);
 
   const scopes: { scopeKey: string; accountFilterId: string | null }[] = [
     { scopeKey: 'ALL', accountFilterId: null },
@@ -111,7 +134,7 @@ export async function syncUserMarketData(
   const warnings: string[] = [];
   const today = toIsoDate(new Date());
 
-  const [accRes, instRes, txMinRes, existingFxRes, existingPricesRes, existingBenchRes] =
+  const [accRes, instRes, txMinRes, existingFxRows, existingPriceRows, existingBenchRows] =
     await Promise.all([
       supabase.from('accounts').select('currency').eq('user_id', userId),
       supabase.from('instruments').select('*').eq('user_id', userId),
@@ -121,21 +144,33 @@ export async function syncUserMarketData(
         .eq('user_id', userId)
         .order('executed_at', { ascending: true })
         .limit(1),
-      supabase
-        .from('fx_rates')
-        .select('currency, rate_date')
-        .eq('user_id', userId)
-        .order('rate_date', { ascending: false }),
-      supabase
-        .from('daily_prices')
-        .select('instrument_id, price_date')
-        .eq('user_id', userId)
-        .order('price_date', { ascending: false }),
-      supabase
-        .from('benchmark_prices')
-        .select('symbol, price_date')
-        .eq('user_id', userId)
-        .order('price_date', { ascending: false }),
+      fetchAllPages((from, to) =>
+        supabase
+          .from('fx_rates')
+          .select('currency, rate_date')
+          .eq('user_id', userId)
+          .order('rate_date', { ascending: false })
+          .order('id')
+          .range(from, to)
+      ),
+      fetchAllPages((from, to) =>
+        supabase
+          .from('daily_prices')
+          .select('instrument_id, price_date')
+          .eq('user_id', userId)
+          .order('price_date', { ascending: false })
+          .order('id')
+          .range(from, to)
+      ),
+      fetchAllPages((from, to) =>
+        supabase
+          .from('benchmark_prices')
+          .select('symbol, price_date')
+          .eq('user_id', userId)
+          .order('price_date', { ascending: false })
+          .order('id')
+          .range(from, to)
+      ),
     ]);
 
   const minDate = txMinRes.data?.[0]?.executed_at
@@ -153,7 +188,7 @@ export async function syncUserMarketData(
   }
 
   const latestFxDateByCur = new Map<string, string>();
-  for (const r of existingFxRes.data ?? []) {
+  for (const r of existingFxRows) {
     if (!latestFxDateByCur.has(r.currency)) {
       latestFxDateByCur.set(r.currency, r.rate_date);
     }
@@ -185,7 +220,7 @@ export async function syncUserMarketData(
 
   // 2. Sync Instrument Quotes
   const latestPriceDateByInst = new Map<string, string>();
-  for (const p of existingPricesRes.data ?? []) {
+  for (const p of existingPriceRows) {
     if (!latestPriceDateByInst.has(p.instrument_id)) {
       latestPriceDateByInst.set(p.instrument_id, p.price_date);
     }
@@ -243,7 +278,7 @@ export async function syncUserMarketData(
 
   // 3. Sync Benchmarks
   const latestBenchBySym = new Map<string, string>();
-  for (const b of existingBenchRes.data ?? []) {
+  for (const b of existingBenchRows) {
     if (!latestBenchBySym.has(b.symbol)) {
       latestBenchBySym.set(b.symbol, b.price_date);
     }

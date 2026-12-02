@@ -49,6 +49,32 @@ export function PositionsClient({ workspace }: { workspace: LoadedUserWorkspace 
     });
   }, [fifo.openPositions, search, sortKey, sortDesc]);
 
+  const openSummary = useMemo(() => {
+    let valuePln = 0;
+    let costPln = 0;
+    let pnlPln = 0;
+    let marketPnlPln = 0;
+    let fxPnlPln = 0;
+    let dividendsPln = 0;
+    for (const p of openRows) {
+      valuePln += p.marketValuePln;
+      costPln += p.totalCostPln;
+      pnlPln += p.unrealizedPnlPln;
+      marketPnlPln += p.marketPnlPln;
+      fxPnlPln += p.fxPnlPln;
+      dividendsPln += p.totalDividendsPln;
+    }
+    return {
+      valuePln,
+      costPln,
+      pnlPln,
+      pnlPct: costPln > 0 ? (pnlPln / costPln) * 100 : 0,
+      marketPnlPln,
+      fxPnlPln,
+      dividendsPln,
+    };
+  }, [openRows]);
+
   const closedRows = useMemo(() => {
     const q = search.trim().toLowerCase();
     return fifo.closedTrades.filter(
@@ -133,7 +159,63 @@ export function PositionsClient({ workspace }: { workspace: LoadedUserWorkspace 
       </div>
 
       {tab === 'open' ? (
-        <div className="overflow-x-auto rounded-2xl border border-slate-800 bg-slate-900/70">
+        <div className="space-y-4">
+          {/* Open Positions Summary Strip */}
+          <div className="grid gap-3 sm:grid-cols-3 lg:grid-cols-6">
+            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3">
+              <div className="text-[11px] text-slate-400">Wartość pozycji PLN</div>
+              <div className="mt-1 text-sm font-bold text-white tabular-nums">
+                {formatCurrency(openSummary.valuePln)}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3">
+              <div className="text-[11px] text-slate-400">Koszt zakupu PLN</div>
+              <div className="mt-1 text-sm font-bold text-slate-200 tabular-nums">
+                {formatCurrency(openSummary.costPln)}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3">
+              <div className="text-[11px] text-slate-400">Zysk niezrealizowany</div>
+              <div
+                className={cn(
+                  'mt-1 text-sm font-bold tabular-nums',
+                  openSummary.pnlPln >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                )}
+              >
+                {formatCurrency(openSummary.pnlPln)} ({formatPct(openSummary.pnlPct)})
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3">
+              <div className="text-[11px] text-slate-400">Łączny efekt ceny</div>
+              <div
+                className={cn(
+                  'mt-1 text-sm font-bold tabular-nums',
+                  openSummary.marketPnlPln >= 0 ? 'text-emerald-300' : 'text-rose-300'
+                )}
+              >
+                {formatCurrency(openSummary.marketPnlPln)}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3">
+              <div className="text-[11px] text-slate-400">Łączny efekt FX</div>
+              <div
+                className={cn(
+                  'mt-1 text-sm font-bold tabular-nums',
+                  openSummary.fxPnlPln >= 0 ? 'text-emerald-300' : 'text-rose-300'
+                )}
+              >
+                {formatCurrency(openSummary.fxPnlPln)}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3">
+              <div className="text-[11px] text-slate-400">Dywidendy pozycji</div>
+              <div className="mt-1 text-sm font-bold text-amber-300 tabular-nums">
+                {formatCurrency(openSummary.dividendsPln)}
+              </div>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto rounded-2xl border border-slate-800 bg-slate-900/70">
           <table className="w-full text-left text-xs">
             <thead className="border-b border-slate-800 bg-slate-950/60 text-[11px] uppercase tracking-wider text-slate-400">
               <tr>
@@ -207,7 +289,12 @@ export function PositionsClient({ workspace }: { workspace: LoadedUserWorkspace 
                     )}
                   </td>
                   <td className="px-3 py-3 text-right font-semibold tabular-nums text-white">
-                    {formatCurrency(p.marketValuePln)}
+                    <div>{formatCurrency(p.marketValuePln)}</div>
+                    {p.instrumentCurrency !== 'PLN' && (
+                      <div className="text-[10px] font-normal text-slate-400">
+                        {formatNumber(p.marketValueInst, 2)} {p.instrumentCurrency}
+                      </div>
+                    )}
                   </td>
                   <td className="px-3 py-3 text-right tabular-nums text-slate-300">
                     {p.weightPct.toFixed(1)}%
@@ -220,6 +307,17 @@ export function PositionsClient({ workspace }: { workspace: LoadedUserWorkspace 
                   >
                     <div>{formatCurrency(p.unrealizedPnlPln)}</div>
                     <div className="text-[11px]">{formatPct(p.unrealizedPnlPct)}</div>
+                    {p.instrumentCurrency !== 'PLN' && (
+                      <div
+                        className={cn(
+                          'text-[10px] font-normal',
+                          p.unrealizedPnlInst >= 0 ? 'text-emerald-500/80' : 'text-rose-400/80'
+                        )}
+                      >
+                        {p.instrumentCurrency}: {formatNumber(p.unrealizedPnlInst, 2)} (
+                        {formatPct(p.unrealizedPnlInstPct)})
+                      </div>
+                    )}
                   </td>
                   <td
                     className={cn(
@@ -251,6 +349,7 @@ export function PositionsClient({ workspace }: { workspace: LoadedUserWorkspace 
               )}
             </tbody>
           </table>
+          </div>
         </div>
       ) : (
         <div className="overflow-x-auto rounded-2xl border border-slate-800 bg-slate-900/70">

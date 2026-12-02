@@ -254,6 +254,12 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
     .map((a) => `${a.name}: ${formatNumber(view.fifo.cashByAccount.get(a.id) ?? 0, 2)} ${a.currency}`)
     .join(' • ');
 
+  const fxCashDiffPln =
+    view.totalProfitPln -
+    (view.fifo.unrealizedPnlTotalPln +
+      view.fifo.realizedPnlTotalPln +
+      view.divReport.totalPassiveIncomeNetPln);
+
   return (
     <div className="space-y-6">
       {/* Header + Account Scope Filter */}
@@ -347,7 +353,10 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
           </div>
           <div className="mt-1.5 text-xs text-slate-400 tabular-nums">
             Niezreal.: {formatCurrency(view.fifo.unrealizedPnlTotalPln)} • Zreal.:{' '}
-            {formatCurrency(view.fifo.realizedPnlTotalPln)}
+            {formatCurrency(view.fifo.realizedPnlTotalPln)} • Dywid.:{' '}
+            {formatCurrency(view.divReport.totalPassiveIncomeNetPln)}
+            {Math.abs(fxCashDiffPln) >= 1 &&
+              ` • FX/Spread: ${formatCurrency(fxCashDiffPln)}`}
           </div>
         </div>
 

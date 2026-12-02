@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { parseXtbUpload } from '@/lib/parsers/xtb';
+import { fetchAllPages } from '@/lib/supabase/paginate';
 import { createSupabaseServerClient } from '@/lib/supabase/server';
 
 export async function POST(request: Request) {
@@ -22,7 +23,7 @@ export async function POST(request: Request) {
     const buffer = Buffer.from(await file.arrayBuffer());
     const parsed = await parseXtbUpload(buffer, file.name);
 
-    const [{ data: existingAccounts }, { data: existingInstruments }, { data: existingTxIds }] =
+    const [{ data: existingAccounts }, { data: existingInstruments }, existingTxIds] =
       await Promise.all([
         supabase
           .from('accounts')
@@ -30,7 +31,14 @@ export async function POST(request: Request) {
           .eq('user_id', user.id)
           .eq('broker', 'xtb'),
         supabase.from('instruments').select('broker_ticker').eq('user_id', user.id),
-        supabase.from('transactions').select('account_id, external_id').eq('user_id', user.id),
+        fetchAllPages((from, to) =>
+          supabase
+            .from('transactions')
+            .select('account_id, external_id')
+            .eq('user_id', user.id)
+            .order('id')
+            .range(from, to)
+        ),
       ]);
 
     const accByExt = new Map(
@@ -40,7 +48,7 @@ export async function POST(request: Request) {
       (existingInstruments ?? []).map((i) => String(i.broker_ticker).toUpperCase())
     );
     const seenExternalKeys = new Set(
-      (existingTxIds ?? []).map((t) => `${t.account_id}::${t.external_id}`)
+      existingTxIds.map((t) => `${t.account_id}::${t.external_id}`)
     );
 
     const previewWorkbooks = parsed.workbooks.map((wb) => {
