@@ -12,6 +12,7 @@ import {
   LineChart,
   Pie,
   PieChart,
+  ReferenceLine,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -35,7 +36,6 @@ import type { OpenPositionSummary } from '@/lib/engine/types';
 import {
   cn,
   formatCurrency,
-  formatDatePl,
   formatNumber,
   formatPct,
 } from '@/lib/utils';
@@ -75,24 +75,75 @@ const CATEGORY_LABELS: Record<string, string> = {
   other: 'Inne',
 };
 
-const TX_LABELS: Record<string, string> = {
-  buy: 'Kupno',
-  sell: 'Sprzedaż',
-  spinoff: 'Spin-off',
-  dividend: 'Dywidenda',
-  dividend_foreign_pl: 'Dywidenda zagr.',
-  withholding_tax: 'Podatek WHT',
-  deposit: 'Wpłata',
-  withdrawal: 'Wypłata',
-  ike_deposit: 'Transfer IKE',
-  transfer: 'Przewalutowanie',
-  free_funds_interest: 'Odsetki',
-  free_funds_interest_tax: 'Podatek od odsetek',
-  cfd_close: 'Zamknięcie CFD',
-  cfd_swap: 'Swap CFD',
-  fee: 'Prowizja',
-  correction: 'Korekta',
-};
+const MONTHS_PL = ['sty', 'lut', 'mar', 'kwi', 'maj', 'cze', 'lip', 'sie', 'wrz', 'paź', 'lis', 'gru'];
+
+function formatAxisDate(isoDate: string, timeframe: Timeframe): string {
+  if (timeframe === '1M') {
+    return `${isoDate.slice(8, 10)}.${isoDate.slice(5, 7)}`;
+  }
+  const monthIdx = Number(isoDate.slice(5, 7)) - 1;
+  const mon = MONTHS_PL[monthIdx] ?? isoDate.slice(5, 7);
+  return `${mon} ${isoDate.slice(2, 4)}`;
+}
+
+function resampleChartPoints<T extends { date: string }>(
+  points: T[],
+  timeframe: Timeframe
+): { points: T[]; granularityLabel: string } {
+  if (points.length <= 2) {
+    return { points, granularityLabel: 'Dziennie' };
+  }
+  const first = points[0];
+  const last = points[points.length - 1];
+  const startMs = new Date(`${first.date}T00:00:00Z`).getTime();
+  const endMs = new Date(`${last.date}T00:00:00Z`).getTime();
+  const spanDays = Math.max(0, (endMs - startMs) / 86_400_000);
+
+  let granularityLabel = 'Dziennie';
+  const grouped: T[] = [];
+
+  if (timeframe === '1M' || spanDays <= 45) {
+    granularityLabel = 'Dziennie';
+    for (let i = 0; i < points.length; i++) {
+      const p = points[i];
+      if (i === 0 || i === points.length - 1) {
+        grouped.push(p);
+      } else {
+        const day = new Date(`${p.date}T00:00:00Z`).getUTCDay();
+        if (day !== 0 && day !== 6) grouped.push(p);
+      }
+    }
+    return { points: grouped, granularityLabel };
+  }
+
+  const bucketMap = new Map<string, T>();
+  if (spanDays <= 400) {
+    granularityLabel = 'Tygodniowo';
+    for (const p of points) {
+      const d = new Date(`${p.date}T00:00:00Z`);
+      const diff = (d.getUTCDay() + 6) % 7;
+      d.setUTCDate(d.getUTCDate() - diff);
+      bucketMap.set(d.toISOString().slice(0, 10), p);
+    }
+  } else if (spanDays <= 800) {
+    granularityLabel = 'Co 2 tyg.';
+    for (const p of points) {
+      const curMs = new Date(`${p.date}T00:00:00Z`).getTime();
+      const idx = Math.floor((curMs - startMs) / (14 * 86_400_000));
+      bucketMap.set(String(idx), p);
+    }
+  } else {
+    granularityLabel = 'Miesięcznie';
+    for (const p of points) {
+      bucketMap.set(p.date.slice(0, 7), p);
+    }
+  }
+
+  const sampled = [...bucketMap.values()];
+  if (sampled[0]?.date !== first.date) sampled.unshift(first);
+  if (sampled[sampled.length - 1]?.date !== last.date) sampled.push(last);
+  return { points: sampled, granularityLabel };
+}
 
 function getCutoffDate(timeframe: Timeframe, latestDate: string): string {
   if (timeframe === 'ALL') return '1900-01-01';
@@ -161,11 +212,15 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
             twrIndex: s.twrIndex,
           }));
 
-    if (sourceSnaps.length === 0) return [];
+    if (sourceSnaps.length === 0) {
+      return { points: [], granularityLabel: 'Dziennie' };
+    }
     const latestDate = sourceSnaps[sourceSnaps.length - 1].snapshotDate;
     const cutoff = getCutoffDate(timeframe, latestDate);
     const filtered = sourceSnaps.filter((s) => s.snapshotDate >= cutoff);
-    if (filtered.length === 0) return [];
+    if (filtered.length === 0) {
+      return { points: [], granularityLabel: 'Dziennie' };
+    }
 
     const findBenchDisplayPrice = (sym: string, isoDate: string): number | null => {
       const list = benchmarkSortedMap.get(sym);
@@ -210,7 +265,7 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
     const wigBase = findBenchBase('WIG20');
     const acwiBase = findBenchBase('ISAC.L');
 
-    return filtered.map((s) => {
+    const rawSeries = filtered.map((s) => {
       const curSp = findBenchDisplayPrice('^GSPC', s.snapshotDate);
       const curWig = findBenchDisplayPrice('WIG20', s.snapshotDate);
       const curAcwi = findBenchDisplayPrice('ISAC.L', s.snapshotDate);
@@ -241,6 +296,8 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
         acwiPct: acwiBase && curAcwi ? Number((((curAcwi / acwiBase) - 1) * 100).toFixed(2)) : null,
       };
     });
+
+    return resampleChartPoints(rawSeries, timeframe);
   }, [view.scopeSnapshots, view.nativeMetrics, isNative, displayCurrency, timeframe, benchmarkSortedMap, fxIndex]);
 
   const allocationData = useMemo(() => {
@@ -289,31 +346,6 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
       }))
       .sort((a, b) => b.value - a.value);
   }, [view.fifo, view.nativeMetrics, isNative, allocMode]);
-
-  const topPerformers = useMemo(() => {
-    const byProfit = [...view.fifo.openPositions].sort((a, b) =>
-      isNative
-        ? b.unrealizedPnlAccount - a.unrealizedPnlAccount
-        : b.unrealizedPnlPln - a.unrealizedPnlPln
-    );
-    return {
-      best: byProfit.slice(0, 4),
-      worst: [...byProfit].reverse().slice(0, 4),
-    };
-  }, [view.fifo.openPositions, isNative]);
-
-  const recentTxs = useMemo(() => {
-    const accMap = new Map(workspace.accounts.map((a) => [a.id, a]));
-    const instMap = new Map(workspace.instruments.map((i) => [i.id, i]));
-    return workspace.transactions
-      .filter((t) => scopeKey === 'ALL' || t.accountId === scopeKey)
-      .slice(0, 8)
-      .map((t) => ({
-        ...t,
-        accountName: accMap.get(t.accountId)?.name ?? 'Konto',
-        ticker: t.instrumentId ? (instMap.get(t.instrumentId)?.brokerTicker ?? '') : '',
-      }));
-  }, [workspace.accounts, workspace.instruments, workspace.transactions, scopeKey]);
 
   if (workspace.transactions.length === 0) {
     return (
@@ -616,7 +648,7 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
               )}
             </div>
 
-            <div className="flex flex-wrap gap-1">
+            <div className="flex flex-wrap items-center gap-1">
               {TIMEFRAMES.map((tf) => (
                 <button
                   key={tf.id}
@@ -636,50 +668,101 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
             </div>
           </div>
 
-          {chartMode === 'return' && (
-            <div className="mb-3 flex flex-wrap items-center gap-1.5 text-[11px]">
-              {(
-                [
-                  { key: 'sp500', label: `S&P 500 (${displayCurrency})`, color: '#3b82f6' },
-                  { key: 'acwi', label: `MSCI ACWI (${displayCurrency})`, color: '#a855f7' },
-                  { key: 'wig20', label: `WIG20 (${displayCurrency})`, color: '#f59e0b' },
-                  { key: 'target8', label: 'Cel 8% rocznie', color: '#38bdf8' },
-                ] as const
-              ).map((b) => {
-                const active = visibleBenchmarks[b.key];
-                return (
-                  <button
-                    key={b.key}
-                    type="button"
-                    onClick={() =>
-                      setVisibleBenchmarks((prev) => ({ ...prev, [b.key]: !prev[b.key] }))
-                    }
-                    className={cn(
-                      'flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-medium transition',
-                      active
-                        ? 'border-slate-700 bg-slate-800/80 text-slate-200'
-                        : 'border-slate-800/70 bg-slate-950/50 text-slate-500 opacity-55 hover:opacity-80'
-                    )}
-                  >
-                    <span
-                      className="h-2 w-2 rounded-full"
-                      style={{ backgroundColor: b.color }}
-                    />
-                    <span>{b.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          )}
+          {(() => {
+            const latestPt = chartSeries.points[chartSeries.points.length - 1] ?? null;
+            const latestPortPct = latestPt
+              ? returnMetric === 'simple'
+                ? latestPt.portfolioSimplePct
+                : latestPt.portfolioTwrPct
+              : null;
 
-          <div className="h-72 w-full">
-            {chartSeries.length === 0 ? (
+            return chartMode === 'return' ? (
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="flex items-center gap-1.5 rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-0.5 font-semibold text-emerald-300 tabular-nums">
+                    <span className="h-2 w-2 rounded-full bg-emerald-400" />
+                    <span>
+                      Portfel ({displayCurrency}):{' '}
+                      {latestPortPct !== null ? formatPct(latestPortPct) : '—'}
+                    </span>
+                  </span>
+                  {(
+                    [
+                      {
+                        key: 'sp500',
+                        label: `S&P 500`,
+                        color: '#3b82f6',
+                        val: latestPt?.sp500Pct ?? null,
+                      },
+                      {
+                        key: 'acwi',
+                        label: `MSCI ACWI`,
+                        color: '#a855f7',
+                        val: latestPt?.acwiPct ?? null,
+                      },
+                      {
+                        key: 'wig20',
+                        label: `WIG20`,
+                        color: '#f59e0b',
+                        val: latestPt?.wig20Pct ?? null,
+                      },
+                      {
+                        key: 'target8',
+                        label: 'Cel 8%/rok',
+                        color: '#38bdf8',
+                        val: latestPt?.target8Pct ?? null,
+                      },
+                    ] as const
+                  ).map((b) => {
+                    const active = visibleBenchmarks[b.key];
+                    return (
+                      <button
+                        key={b.key}
+                        type="button"
+                        onClick={() =>
+                          setVisibleBenchmarks((prev) => ({ ...prev, [b.key]: !prev[b.key] }))
+                        }
+                        className={cn(
+                          'flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-medium tabular-nums transition',
+                          active
+                            ? 'border-slate-700 bg-slate-800/80 text-slate-200'
+                            : 'border-slate-800/70 bg-slate-950/50 text-slate-500 opacity-55 hover:opacity-80'
+                        )}
+                      >
+                        <span
+                          className="h-2 w-2 rounded-full"
+                          style={{ backgroundColor: b.color }}
+                        />
+                        <span>
+                          {b.label}
+                          {b.val !== null ? `: ${formatPct(b.val)}` : ''}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <span className="text-[10px] font-medium text-slate-500">
+                  Podziałka: {chartSeries.granularityLabel}
+                </span>
+              </div>
+            ) : (
+              <div className="mb-2 flex justify-end text-[10px] font-medium text-slate-500">
+                Podziałka: {chartSeries.granularityLabel}
+              </div>
+            );
+          })()}
+
+          <div className="h-96 w-full">
+            {chartSeries.points.length === 0 ? (
               <div className="flex h-full items-center justify-center text-xs text-slate-500">
                 Brak danych historycznych. Kliknij „Odśwież notowania”, aby wygenerować krzywą.
               </div>
             ) : chartMode === 'value' ? (
               <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={chartSeries} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+                <AreaChart
+                  data={chartSeries.points}
+                  margin={{ top: 8, right: 12, left: 0, bottom: 0 }}
+                >
                   <defs>
                     <linearGradient id="valGrad" x1="0" y1="0" x2="0" y2="1">
                       <stop offset="5%" stopColor="#10b981" stopOpacity={0.35} />
@@ -687,7 +770,12 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
                     </linearGradient>
                   </defs>
                   <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                  <XAxis dataKey="date" tick={{ fill: '#94a3b8', fontSize: 11 }} minTickGap={30} />
+                  <XAxis
+                    dataKey="date"
+                    tick={{ fill: '#94a3b8', fontSize: 11 }}
+                    tickFormatter={(d: string) => formatAxisDate(d, timeframe)}
+                    minTickGap={42}
+                  />
                   <YAxis
                     tick={{ fill: '#94a3b8', fontSize: 11 }}
                     tickFormatter={(v: number) =>
@@ -704,6 +792,7 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
                       borderRadius: '0.75rem',
                       fontSize: '12px',
                     }}
+                    labelFormatter={(d) => `Data: ${String(d)}`}
                     formatter={(val, name) => [
                       formatCurrency(Number(val), displayCurrency),
                       name === 'totalValue' ? 'Wartość portfela' : 'Wpłaty netto',
@@ -733,9 +822,18 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
               </ResponsiveContainer>
             ) : (
               <ResponsiveContainer width="100%" height="100%">
-                <LineChart data={chartSeries} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+                <LineChart
+                  data={chartSeries.points}
+                  margin={{ top: 8, right: 12, left: 0, bottom: 0 }}
+                >
                   <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                  <XAxis dataKey="date" tick={{ fill: '#94a3b8', fontSize: 11 }} minTickGap={30} />
+                  <ReferenceLine y={0} stroke="#475569" strokeDasharray="3 3" />
+                  <XAxis
+                    dataKey="date"
+                    tick={{ fill: '#94a3b8', fontSize: 11 }}
+                    tickFormatter={(d: string) => formatAxisDate(d, timeframe)}
+                    minTickGap={42}
+                  />
                   <YAxis
                     tick={{ fill: '#94a3b8', fontSize: 11 }}
                     tickFormatter={(v: number) => `${v}%`}
@@ -748,6 +846,7 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
                       borderRadius: '0.75rem',
                       fontSize: '12px',
                     }}
+                    labelFormatter={(d) => `Data: ${String(d)}`}
                     formatter={(val, name) => {
                       const labels: Record<string, string> = {
                         portfolioSimplePct: `Twój portfel (prosta stopa ${displayCurrency})`,
@@ -758,19 +857,6 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
                         target8Pct: 'Cel 8% rocznie',
                       };
                       return [`${Number(val).toFixed(2)}%`, labels[String(name)] ?? String(name)];
-                    }}
-                  />
-                  <Legend
-                    formatter={(v) => {
-                      const labels: Record<string, string> = {
-                        portfolioSimplePct: `Portfel (${displayCurrency})`,
-                        portfolioTwrPct: `Portfel TWR (${displayCurrency})`,
-                        sp500Pct: `S&P 500 (${displayCurrency})`,
-                        wig20Pct: `WIG20 (${displayCurrency})`,
-                        acwiPct: `MSCI ACWI (${displayCurrency})`,
-                        target8Pct: 'Cel 8% rocznie',
-                      };
-                      return labels[v] ?? v;
                     }}
                   />
                   <Line
@@ -785,7 +871,7 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
                       type="monotone"
                       dataKey="sp500Pct"
                       stroke="#3b82f6"
-                      strokeWidth={1.5}
+                      strokeWidth={1.75}
                       dot={false}
                       connectNulls
                     />
@@ -795,7 +881,7 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
                       type="monotone"
                       dataKey="wig20Pct"
                       stroke="#f59e0b"
-                      strokeWidth={1.5}
+                      strokeWidth={1.75}
                       dot={false}
                       connectNulls
                     />
@@ -805,7 +891,7 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
                       type="monotone"
                       dataKey="acwiPct"
                       stroke="#a855f7"
-                      strokeWidth={1.5}
+                      strokeWidth={1.75}
                       dot={false}
                       connectNulls
                     />
@@ -847,15 +933,15 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
             </select>
           </div>
 
-          <div className="h-48 w-full">
+          <div className="h-60 w-full">
             <ResponsiveContainer width="100%" height="100%">
               <PieChart>
                 <Pie
                   data={allocationData}
                   dataKey="value"
                   nameKey="name"
-                  innerRadius={50}
-                  outerRadius={78}
+                  innerRadius={56}
+                  outerRadius={88}
                   paddingAngle={2}
                 >
                   {allocationData.map((entry, idx) => (
@@ -875,7 +961,7 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
             </ResponsiveContainer>
           </div>
 
-          <div className="mt-2 space-y-1.5">
+          <div className="mt-3 space-y-2">
             {allocationData.slice(0, 6).map((row, idx) => (
               <div key={row.name} className="flex items-center justify-between text-xs">
                 <div className="flex items-center gap-2 truncate">
@@ -888,142 +974,6 @@ export function DashboardClient({ workspace }: { workspace: LoadedUserWorkspace 
                 <span className="font-medium text-slate-200 tabular-nums">
                   {row.pct.toFixed(1)}%
                 </span>
-              </div>
-            ))}
-          </div>
-        </div>
-      </div>
-
-      {/* Bottom Row: Top/Bottom + Recent Operations */}
-      <div className="grid gap-6 lg:grid-cols-2">
-        <div className="rounded-2xl border border-slate-800/80 bg-slate-900/70 p-5">
-          <div className="mb-4 flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-white">Najlepsze i najsłabsze pozycje</h2>
-            <Link href="/positions" className="text-xs text-emerald-400 hover:underline">
-              Wszystkie pozycje →
-            </Link>
-          </div>
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div>
-              <div className="mb-2 text-[11px] font-medium uppercase tracking-wider text-emerald-400">
-                Liderzy ({displayCurrency})
-              </div>
-              <div className="space-y-2">
-                {topPerformers.best.map((p) => {
-                  const pnl = isNative ? p.unrealizedPnlAccount : p.unrealizedPnlPln;
-                  const pnlPct = isNative ? p.unrealizedPnlInstPct : p.unrealizedPnlPct;
-                  return (
-                    <div
-                      key={`${p.accountId}-${p.instrumentId}`}
-                      className="flex items-center justify-between rounded-xl bg-slate-950/60 px-3 py-2 text-xs"
-                    >
-                      <div className="min-w-0">
-                        <div className="font-medium text-white">{p.brokerTicker}</div>
-                        <div className="truncate text-[11px] text-slate-400">{p.accountName}</div>
-                      </div>
-                      <div className="text-right tabular-nums">
-                        <div
-                          className={cn(
-                            'font-medium',
-                            pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                          )}
-                        >
-                          {formatCurrency(pnl, displayCurrency)}
-                        </div>
-                        <div
-                          className={cn(
-                            'text-[11px]',
-                            pnlPct >= 0 ? 'text-emerald-500' : 'text-rose-500'
-                          )}
-                        >
-                          {formatPct(pnlPct)}
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div>
-              <div className="mb-2 text-[11px] font-medium uppercase tracking-wider text-rose-400">
-                Maruderzy ({displayCurrency})
-              </div>
-              <div className="space-y-2">
-                {topPerformers.worst.map((p) => {
-                  const pnl = isNative ? p.unrealizedPnlAccount : p.unrealizedPnlPln;
-                  const pnlPct = isNative ? p.unrealizedPnlInstPct : p.unrealizedPnlPct;
-                  return (
-                    <div
-                      key={`${p.accountId}-${p.instrumentId}`}
-                      className="flex items-center justify-between rounded-xl bg-slate-950/60 px-3 py-2 text-xs"
-                    >
-                      <div className="min-w-0">
-                        <div className="font-medium text-white">{p.brokerTicker}</div>
-                        <div className="truncate text-[11px] text-slate-400">{p.accountName}</div>
-                      </div>
-                      <div className="text-right tabular-nums">
-                        <div
-                          className={cn(
-                            'font-medium',
-                            pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                          )}
-                        >
-                          {formatCurrency(pnl, displayCurrency)}
-                        </div>
-                        <div
-                          className={cn(
-                            'text-[11px]',
-                            pnlPct >= 0 ? 'text-emerald-500' : 'text-rose-500'
-                          )}
-                        >
-                          {formatPct(pnlPct)}
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div className="rounded-2xl border border-slate-800/80 bg-slate-900/70 p-5">
-          <div className="mb-4 flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-white">Ostatnie operacje</h2>
-            <Link href="/transactions" className="text-xs text-emerald-400 hover:underline">
-              Pełna księga →
-            </Link>
-          </div>
-          <div className="space-y-2">
-            {recentTxs.map((tx) => (
-              <div
-                key={tx.id}
-                className="flex items-center justify-between rounded-xl bg-slate-950/60 px-3 py-2 text-xs"
-              >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="font-medium text-white">
-                      {TX_LABELS[tx.type] ?? tx.type}
-                    </span>
-                    {tx.ticker && (
-                      <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
-                        {tx.ticker}
-                      </span>
-                    )}
-                  </div>
-                  <div className="text-[11px] text-slate-400">
-                    {formatDatePl(tx.executedAt)} • {tx.accountName}
-                  </div>
-                </div>
-                <div
-                  className={cn(
-                    'font-semibold tabular-nums',
-                    tx.amount >= 0 ? 'text-emerald-400' : 'text-slate-200'
-                  )}
-                >
-                  {formatCurrency(tx.amount, tx.currency)}
-                </div>
               </div>
             ))}
           </div>
