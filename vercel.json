@@ -1,0 +1,16 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "src/app/api/schedules/sync-market/route.ts": {
+      "experimentalTriggers": [{ "type": "schedule/v1beta" }]
+    }
+  },
+  "schedules": {
+    "sync-market": {
+      "schedule": "30 22 * * 1-5",
+      "timezone": "Europe/Warsaw",
+      "jitter": 15,
+      "function": "api/schedules/sync-market"
+    }
+  }
+}

@@ -1,0 +1,24 @@
+# Private user data & exports (NEVER commit!)
+Przykładowe_pliki/
+samples/
+
+# Environment variables
+.env
+.env.local
+.env*.local
+
+# Dependencies
+node_modules/
+
+# Build & cache outputs
+.next/
+out/
+.vercel/
+coverage/
+*.tsbuildinfo
+next-env.d.ts
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db

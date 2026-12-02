@@ -1,0 +1,6 @@
+project_id = "portfel-inwestycje"
+
+[auth]
+site_url = "https://020720041.xyz"
+additional_redirect_urls = ["http://localhost:3000", "https://020720041.xyz"]
+enable_signup = false

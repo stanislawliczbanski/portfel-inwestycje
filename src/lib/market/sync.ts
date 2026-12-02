@@ -1,0 +1,287 @@
+import type { SupabaseClient } from '@supabase/supabase-js';
+import { buildDailySnapshots } from '@/lib/engine/snapshots';
+import { toIsoDate } from '@/lib/utils';
+import {
+  mapDbAccount,
+  mapDbDailyPrice,
+  mapDbFxRate,
+  mapDbInstrument,
+  mapDbTransaction,
+} from '@/lib/data/mappers';
+import { fetchNbpTabelaARates } from './nbp';
+import { BENCHMARKS, fetchInstrumentDailyQuotes } from './quotes';
+
+function subtractDaysIso(isoDate: string, days: number): string {
+  const d = new Date(`${isoDate}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() - days);
+  return d.toISOString().slice(0, 10);
+}
+
+export interface MarketSyncSummary {
+  fxUpserted: number;
+  pricesUpserted: number;
+  benchmarksUpserted: number;
+  snapshotsUpserted: number;
+  warnings: string[];
+}
+
+export async function rebuildUserSnapshots(
+  supabase: SupabaseClient,
+  userId: string
+): Promise<number> {
+  const [accRes, instRes, txRes, priceRes, fxRes] = await Promise.all([
+    supabase.from('accounts').select('*').eq('user_id', userId),
+    supabase.from('instruments').select('*').eq('user_id', userId),
+    supabase.from('transactions').select('*').eq('user_id', userId).order('executed_at'),
+    supabase.from('daily_prices').select('*').eq('user_id', userId).order('price_date'),
+    supabase.from('fx_rates').select('*').eq('user_id', userId).order('rate_date'),
+  ]);
+
+  if (accRes.error) throw accRes.error;
+  if (instRes.error) throw instRes.error;
+  if (txRes.error) throw txRes.error;
+  if (priceRes.error) throw priceRes.error;
+  if (fxRes.error) throw fxRes.error;
+
+  const accounts = (accRes.data ?? []).map(mapDbAccount);
+  const instruments = (instRes.data ?? []).map(mapDbInstrument);
+  const transactions = (txRes.data ?? []).map(mapDbTransaction);
+  const dailyPrices = (priceRes.data ?? []).map(mapDbDailyPrice);
+  const fxRates = (fxRes.data ?? []).map(mapDbFxRate);
+
+  const scopes: { scopeKey: string; accountFilterId: string | null }[] = [
+    { scopeKey: 'ALL', accountFilterId: null },
+    ...accounts.map((a) => ({ scopeKey: a.id, accountFilterId: a.id })),
+  ];
+
+  const today = toIsoDate(new Date());
+  const rowsToUpsert: Record<string, unknown>[] = [];
+
+  for (const sc of scopes) {
+    const pts = buildDailySnapshots({
+      accounts,
+      instruments,
+      transactions,
+      dailyPrices,
+      fxRates,
+      accountFilterId: sc.accountFilterId,
+      asOfDate: today,
+    });
+    for (const p of pts) {
+      rowsToUpsert.push({
+        user_id: userId,
+        scope_key: sc.scopeKey,
+        snapshot_date: p.snapshotDate,
+        total_value_pln: Number(p.totalValuePln.toFixed(4)),
+        invested_value_pln: Number(p.investedValuePln.toFixed(4)),
+        cash_pln: Number(p.cashPln.toFixed(4)),
+        net_deposits_pln: Number(p.netDepositsPln.toFixed(4)),
+        realized_pnl_pln: Number(p.realizedPnlPln.toFixed(4)),
+        unrealized_pnl_pln: Number(p.unrealizedPnlPln.toFixed(4)),
+        dividends_pln: Number(p.dividendsPln.toFixed(4)),
+        twr_index: Number(p.twrIndex.toFixed(8)),
+      });
+    }
+  }
+
+  // Delete old snapshots first so rollbacks don't leave ghost points
+  const { error: delErr } = await supabase
+    .from('portfolio_daily_snapshots')
+    .delete()
+    .eq('user_id', userId);
+  if (delErr) throw delErr;
+
+  let totalInserted = 0;
+  for (let i = 0; i < rowsToUpsert.length; i += 500) {
+    const chunk = rowsToUpsert.slice(i, i + 500);
+    const { error } = await supabase
+      .from('portfolio_daily_snapshots')
+      .upsert(chunk, { onConflict: 'user_id,scope_key,snapshot_date' });
+    if (error) throw error;
+    totalInserted += chunk.length;
+  }
+
+  return totalInserted;
+}
+
+export async function syncUserMarketData(
+  supabase: SupabaseClient,
+  userId: string
+): Promise<MarketSyncSummary> {
+  const warnings: string[] = [];
+  const today = toIsoDate(new Date());
+
+  const [accRes, instRes, txMinRes, existingFxRes, existingPricesRes, existingBenchRes] =
+    await Promise.all([
+      supabase.from('accounts').select('currency').eq('user_id', userId),
+      supabase.from('instruments').select('*').eq('user_id', userId),
+      supabase
+        .from('transactions')
+        .select('executed_at')
+        .eq('user_id', userId)
+        .order('executed_at', { ascending: true })
+        .limit(1),
+      supabase
+        .from('fx_rates')
+        .select('currency, rate_date')
+        .eq('user_id', userId)
+        .order('rate_date', { ascending: false }),
+      supabase
+        .from('daily_prices')
+        .select('instrument_id, price_date')
+        .eq('user_id', userId)
+        .order('price_date', { ascending: false }),
+      supabase
+        .from('benchmark_prices')
+        .select('symbol, price_date')
+        .eq('user_id', userId)
+        .order('price_date', { ascending: false }),
+    ]);
+
+  const minDate = txMinRes.data?.[0]?.executed_at
+    ? subtractDaysIso(toIsoDate(txMinRes.data[0].executed_at), 7)
+    : subtractDaysIso(today, 90);
+
+  // 1. Sync FX rates (NBP Tabela A)
+  const currencies = new Set<string>(['USD', 'EUR']);
+  for (const a of accRes.data ?? []) {
+    if (a.currency && a.currency !== 'PLN') currencies.add(a.currency.toUpperCase());
+  }
+  const instruments = (instRes.data ?? []).map(mapDbInstrument);
+  for (const inst of instruments) {
+    if (inst.currency && inst.currency !== 'PLN') currencies.add(inst.currency.toUpperCase());
+  }
+
+  const latestFxDateByCur = new Map<string, string>();
+  for (const r of existingFxRes.data ?? []) {
+    if (!latestFxDateByCur.has(r.currency)) {
+      latestFxDateByCur.set(r.currency, r.rate_date);
+    }
+  }
+
+  let fxUpserted = 0;
+  for (const cur of currencies) {
+    const last = latestFxDateByCur.get(cur);
+    const startDate = last ? subtractDaysIso(last, 4) : minDate;
+    const rates = await fetchNbpTabelaARates(cur, startDate, today);
+    if (rates.length === 0) continue;
+
+    const payload = rates.map((r) => ({
+      user_id: userId,
+      rate_date: r.rateDate,
+      currency: r.currency,
+      rate_to_pln: r.rateToPln,
+      source: 'nbp',
+    }));
+
+    for (let i = 0; i < payload.length; i += 500) {
+      const { error } = await supabase
+        .from('fx_rates')
+        .upsert(payload.slice(i, i + 500), { onConflict: 'user_id,currency,rate_date' });
+      if (error) warnings.push(`FX ${cur}: ${error.message}`);
+      else fxUpserted += payload.slice(i, i + 500).length;
+    }
+  }
+
+  // 2. Sync Instrument Quotes
+  const latestPriceDateByInst = new Map<string, string>();
+  for (const p of existingPricesRes.data ?? []) {
+    if (!latestPriceDateByInst.has(p.instrument_id)) {
+      latestPriceDateByInst.set(p.instrument_id, p.price_date);
+    }
+  }
+
+  let pricesUpserted = 0;
+  for (const inst of instruments) {
+    if (inst.category === 'cfd' || inst.quoteProvider === 'manual') continue;
+    const last = latestPriceDateByInst.get(inst.id);
+    const startDate = last ? subtractDaysIso(last, 5) : minDate;
+
+    const bars = await fetchInstrumentDailyQuotes({
+      brokerTicker: inst.brokerTicker,
+      quoteProvider: inst.quoteProvider,
+      providerSymbol: inst.providerSymbol,
+      priceMultiplier: inst.priceMultiplier,
+      startDate,
+      endDate: today,
+    });
+
+    if (bars.length === 0) {
+      if (!inst.lastKnownPrice) {
+        warnings.push(`Brak notowań dla ${inst.brokerTicker} (${inst.providerSymbol ?? 'brak symbolu'})`);
+      }
+      continue;
+    }
+
+    const payload = bars.map((b) => ({
+      user_id: userId,
+      instrument_id: inst.id,
+      price_date: b.priceDate,
+      close_price: b.closePrice,
+      currency: inst.currency,
+      source: b.source,
+    }));
+
+    for (let i = 0; i < payload.length; i += 500) {
+      const { error } = await supabase
+        .from('daily_prices')
+        .upsert(payload.slice(i, i + 500), { onConflict: 'instrument_id,price_date' });
+      if (error) warnings.push(`Cena ${inst.brokerTicker}: ${error.message}`);
+      else pricesUpserted += payload.slice(i, i + 500).length;
+    }
+
+    const newest = bars[bars.length - 1];
+    await supabase
+      .from('instruments')
+      .update({
+        last_known_price: newest.closePrice,
+        last_known_price_at: new Date(`${newest.priceDate}T21:00:00Z`).toISOString(),
+      })
+      .eq('id', inst.id)
+      .eq('user_id', userId);
+  }
+
+  // 3. Sync Benchmarks
+  const latestBenchBySym = new Map<string, string>();
+  for (const b of existingBenchRes.data ?? []) {
+    if (!latestBenchBySym.has(b.symbol)) {
+      latestBenchBySym.set(b.symbol, b.price_date);
+    }
+  }
+
+  let benchmarksUpserted = 0;
+  for (const bench of BENCHMARKS) {
+    const last = latestBenchBySym.get(bench.symbol);
+    const startDate = last ? subtractDaysIso(last, 5) : minDate;
+    const bars = await bench.fetch(startDate, today);
+    if (bars.length === 0) continue;
+
+    const payload = bars.map((b) => ({
+      user_id: userId,
+      symbol: bench.symbol,
+      price_date: b.priceDate,
+      close_price: b.closePrice,
+      currency: bench.currency,
+      source: b.source,
+    }));
+
+    for (let i = 0; i < payload.length; i += 500) {
+      const { error } = await supabase
+        .from('benchmark_prices')
+        .upsert(payload.slice(i, i + 500), { onConflict: 'user_id,symbol,price_date' });
+      if (error) warnings.push(`Benchmark ${bench.symbol}: ${error.message}`);
+      else benchmarksUpserted += payload.slice(i, i + 500).length;
+    }
+  }
+
+  // 4. Rebuild daily portfolio snapshots
+  const snapshotsUpserted = await rebuildUserSnapshots(supabase, userId);
+
+  return {
+    fxUpserted,
+    pricesUpserted,
+    benchmarksUpserted,
+    snapshotsUpserted,
+    warnings,
+  };
+}
